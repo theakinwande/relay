@@ -18,7 +18,7 @@ and durable API.
 -   [x] `GET /readyz`
 -   [x] `POST /v1/jobs`
 -   [x] `GET /v1/jobs/{id}`
--   [x] Automated handler and config/validation unit tests (`TestRepositoryCreateAndGetByID` is written and skips unless `RELAY_TEST_DATABASE_URL` is set)
+-   [x] Automated handler, config, validation, and PostgreSQL repository tests (integration tests run when `RELAY_TEST_DATABASE_URL` is set)
 -   [x] Strict startup configuration validation
 -   [x] Structured logging and request IDs
 
@@ -26,16 +26,16 @@ and durable API.
 
 **Goal:** submit a job and execute it in a separate worker process.
 
--   [ ] Transactional outbox table and publisher
--   [ ] Redis Streams producer
--   [ ] Consumer groups
--   [ ] Worker process and task-handler registry
--   [ ] Bounded goroutine worker pool
--   [ ] Durable attempt records
--   [ ] Acknowledgement after durable outcome
--   [ ] Pending-message recovery
--   [ ] Worker heartbeat and graceful shutdown
--   [ ] Integration tests with multiple worker instances
+-   [x] Transactional outbox table and publisher
+-   [x] Redis Streams producer
+-   [x] Consumer groups
+-   [x] Worker process and task-handler registry
+-   [x] Bounded goroutine worker pool
+-   [x] Durable attempt records
+-   [x] Acknowledgement after durable outcome
+-   [x] Pending-message recovery
+-   [x] Worker heartbeat and graceful shutdown
+-   [x] Integration tests with multiple worker instances
 
 ## Phase 3 --- Reliability and job controls
 

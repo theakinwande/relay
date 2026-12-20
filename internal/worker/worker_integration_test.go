@@ -1,0 +1,272 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"relay/internal/database"
+	"relay/internal/jobs"
+	"relay/internal/queue"
+)
+
+type testRedisSource struct {
+	rdb    *redis.Client
+	stream string
+	group  string
+}
+
+func (s *testRedisSource) EnsureGroup(ctx context.Context) error {
+	err := s.rdb.XGroupCreateMkStream(ctx, s.stream, s.group, "0").Err()
+	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+		return err
+	}
+	return nil
+}
+
+func (s *testRedisSource) PublishJob(ctx context.Context, jobID string) error {
+	return s.rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: s.stream,
+		Values: map[string]any{"job_id": jobID},
+	}).Err()
+}
+
+func (s *testRedisSource) Read(ctx context.Context, consumer string, count int64, block time.Duration) ([]queue.Message, error) {
+	streams, err := s.rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+		Group:    s.group,
+		Consumer: consumer,
+		Streams:  []string{s.stream, ">"},
+		Count:    count,
+		Block:    block,
+	}).Result()
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []queue.Message
+	for _, stream := range streams {
+		for _, msg := range stream.Messages {
+			jobID, _ := msg.Values["job_id"].(string)
+			out = append(out, queue.Message{ID: msg.ID, JobID: jobID})
+		}
+	}
+	return out, nil
+}
+
+func (s *testRedisSource) ClaimStale(ctx context.Context, consumer string, minIdle time.Duration, count int64) ([]queue.Message, error) {
+	msgs, _, err := s.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+		Stream:   s.stream,
+		Group:    s.group,
+		Consumer: consumer,
+		MinIdle:  minIdle,
+		Start:    "0-0",
+		Count:    count,
+	}).Result()
+	if err != nil {
+		return nil, err
+	}
+	var out []queue.Message
+	for _, msg := range msgs {
+		jobID, _ := msg.Values["job_id"].(string)
+		out = append(out, queue.Message{ID: msg.ID, JobID: jobID})
+	}
+	return out, nil
+}
+
+func (s *testRedisSource) Ack(ctx context.Context, messageID string) error {
+	return s.rdb.XAck(ctx, s.stream, s.group, messageID).Err()
+}
+
+func (s *testRedisSource) SetHeartbeat(ctx context.Context, workerID string, payload []byte, ttl time.Duration) error {
+	return s.rdb.Set(ctx, "relay:test:worker:"+workerID, payload, ttl).Err()
+}
+
+func (s *testRedisSource) ClearHeartbeat(ctx context.Context, workerID string) error {
+	return s.rdb.Del(ctx, "relay:test:worker:"+workerID).Err()
+}
+
+func TestMultipleWorkersProcessJobsOnce(t *testing.T) {
+	dbURL := os.Getenv("RELAY_TEST_DATABASE_URL")
+	redisAddr := os.Getenv("RELAY_TEST_REDIS_ADDR")
+	if dbURL == "" || redisAddr == "" {
+		t.Skip("RELAY_TEST_DATABASE_URL and RELAY_TEST_REDIS_ADDR must be set; skipping worker integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pool, err := database.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+	t.Cleanup(func() {
+		_ = rdb.Close()
+	})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Fatalf("ping redis: %v", err)
+	}
+
+	const jobCount = 10
+	suffix := time.Now().UnixNano()
+	queueName := fmt.Sprintf("worker-test-%d", suffix)
+	stream := fmt.Sprintf("relay:test:%d", suffix)
+	group := fmt.Sprintf("relay-test-group-%d", suffix)
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM jobs WHERE queue_id IN (SELECT id FROM queues WHERE name = $1)", queueName); err != nil {
+			t.Errorf("cleanup jobs for queue %s: %v", queueName, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM queues WHERE name = $1", queueName); err != nil {
+			t.Errorf("cleanup queue %s: %v", queueName, err)
+		}
+		if err := rdb.Del(cleanupCtx, stream).Err(); err != nil {
+			t.Errorf("cleanup redis stream %s: %v", stream, err)
+		}
+	})
+
+	repo := jobs.NewRepository(pool)
+	source := &testRedisSource{rdb: rdb, stream: stream, group: group}
+	if err := source.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+
+	for i := 0; i < jobCount; i++ {
+		job, err := repo.Create(ctx, jobs.CreateInput{
+			Queue:       queueName,
+			TaskName:    "noop",
+			Payload:     json.RawMessage(`{"ok":true}`),
+			MaxAttempts: 2,
+		})
+		if err != nil {
+			t.Fatalf("create job %d: %v", i, err)
+		}
+		if err := source.PublishJob(ctx, job.ID); err != nil {
+			t.Fatalf("publish job %d: %v", i, err)
+		}
+	}
+
+	var handled atomic.Int32
+	registry := NewRegistry()
+	if err := registry.Register("noop", func(context.Context, jobs.Job) error {
+		handled.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	}); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	workers := make([]*Worker, 0, 2)
+	for i := 0; i < 2; i++ {
+		w, err := New(repo, source, registry, logger, Config{
+			ID:                fmt.Sprintf("worker-%d-%d", i, suffix),
+			Concurrency:       2,
+			HandlerTimeout:    time.Second,
+			VisibilityTimeout: 2 * time.Second,
+			HeartbeatInterval: 50 * time.Millisecond,
+			ShutdownTimeout:   time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new worker %d: %v", i, err)
+		}
+		w.readBlock = 50 * time.Millisecond
+		w.recoveryEvery = 200 * time.Millisecond
+		workers = append(workers, w)
+	}
+
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(workers))
+	for _, w := range workers {
+		wg.Add(1)
+		go func(w *Worker) {
+			defer wg.Done()
+			errCh <- w.Run(workerCtx)
+		}(w)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var completed int
+		err := pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM jobs j
+			JOIN queues q ON q.id = j.queue_id
+			WHERE q.name = $1 AND j.status = 'completed'
+		`, queueName).Scan(&completed)
+		if err != nil {
+			t.Fatalf("count completed jobs: %v", err)
+		}
+		if completed == jobCount {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for completed jobs: %d/%d done", completed, jobCount)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	cancelWorkers()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("worker Run: %v", err)
+		}
+	}
+
+	if handled.Load() != jobCount {
+		t.Fatalf("handler executions = %d, want %d", handled.Load(), jobCount)
+	}
+
+	var badAttempts int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM jobs j
+		JOIN queues q ON q.id = j.queue_id
+		WHERE q.name = $1 AND (j.attempts != 1 OR j.status != 'completed')
+	`, queueName).Scan(&badAttempts); err != nil {
+		t.Fatalf("count bad jobs: %v", err)
+	}
+	if badAttempts != 0 {
+		t.Fatalf("jobs with unexpected attempts/status = %d, want 0", badAttempts)
+	}
+
+	var completedAttempts int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*)
+		FROM job_attempts a
+		JOIN jobs j ON j.id = a.job_id
+		JOIN queues q ON q.id = j.queue_id
+		WHERE q.name = $1 AND a.status = 'completed'
+	`, queueName).Scan(&completedAttempts); err != nil {
+		t.Fatalf("count completed attempts: %v", err)
+	}
+	if completedAttempts != jobCount {
+		t.Fatalf("completed attempts = %d, want %d", completedAttempts, jobCount)
+	}
+
+	pending, err := rdb.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("XPending: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending messages = %d, want 0", pending.Count)
+	}
+}

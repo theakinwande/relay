@@ -4,9 +4,11 @@ Base URL for local development: `http://localhost:8080`
 
 Current API version prefix: `/v1`
 
-> Phase 1 status: this document describes the initial job submission and
-> retrieval API. Authentication, listing, cancellation, retries, and
-> worker controls are not implemented yet.
+> Phase 2 status: the HTTP contract remains the Phase 1 job submission
+> and retrieval API. Submitted jobs are dispatched through the
+> transactional outbox to Redis Streams and executed by worker processes.
+> Authentication, listing, cancellation, and worker control endpoints are
+> not implemented yet.
 
 ## Conventions
 
@@ -128,7 +130,9 @@ Possible errors:
 ### `GET /v1/jobs/{id}`
 
 Returns a job by UUID using the same JSON representation as
-`POST /v1/jobs`.
+`POST /v1/jobs`. While the worker is running, `status` may be `pending`,
+`processing`, `completed`, or `dead`, and `attempts` reflects the number
+of execution attempts started.
 
 Example:
 
@@ -152,7 +156,8 @@ Possible responses:
 -   No idempotency request header handling yet.
 -   No queue filtering or queue management endpoints.
 -   No cancellation endpoint.
--   No worker execution or status transition endpoint.
+-   No endpoint to inspect workers, attempts, or queues.
+-   Task handlers are registered in the worker process, not through the API.
 -   No rate limiting.
 -   No formal OpenAPI specification yet.
 

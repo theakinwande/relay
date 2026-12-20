@@ -32,7 +32,6 @@ process boundaries.
                   +-------+-------+
                           |
                  Transactional outbox
-                    (planned)
                           |
                           v
                   +---------------+
@@ -63,18 +62,21 @@ interface.
 -   Accepts and validates client requests.
 -   Authenticates clients (planned).
 -   Creates and reads durable job records.
--   Writes an outbox event in the same database transaction as a new job
-    (planned).
+-   Writes an outbox event in the same database transaction as a new job.
 -   Exposes health and readiness endpoints.
 
 ### Worker process
 
 -   Registers task handlers.
--   Consumes messages from Redis Streams (planned).
+-   Consumes messages from Redis Streams as part of a consumer group.
 -   Executes handlers with bounded concurrency.
--   Records attempts and outcomes.
+-   Records attempts and outcomes in PostgreSQL.
 -   Acknowledges messages only after the outcome is durably recorded.
 -   Reports heartbeats and supports graceful shutdown.
+-   Runs the transactional outbox publisher, which reads unpublished
+    events with `FOR UPDATE SKIP LOCKED` and publishes them to the
+    `relay:jobs` stream. Publishing may repeat after a crash; consumers
+    tolerate duplicate delivery.
 
 ### Scheduler process
 
@@ -148,8 +150,10 @@ failures and retries do not overwrite execution history.
 
 ### Worker
 
-A running execution process or worker instance. Future worker records
-will include identity, heartbeat, capacity, and status.
+A running execution process or worker instance. The current worker has
+an identity composed from hostname, PID, and random bytes; its heartbeat
+and concurrency are stored as an expiring Redis key. Durable worker
+records with capacity and status history are a later concern.
 
 ### Outbox event
 
@@ -158,23 +162,25 @@ transport. It is written in the same transaction as the associated job.
 
 ## 6. Job lifecycle
 
-Initial and planned states:
+Current job transitions:
 
 ``` text
 pending -----> processing -----> completed
-                  |
-                  +-----------> failed
-                  |
-                  +-----------> pending (retry scheduled)
-                  |
-                  +-----------> dead (attempt limit reached)
+   ^              |
+   |              +-----------> pending (retry while attempts remain)
+   |              |
+   |              +-----------> dead (attempt limit reached)
+   |
+   +--------------------------- (retry dispatch through outbox)
 
-scheduled --------------------> pending
+scheduled --------------------> pending (planned delayed jobs)
 ```
 
-The exact transition rules will be implemented in the job service and
-worker state machine. Clients must not be allowed to arbitrarily set
-internal execution states.
+Job attempts separately transition `processing` -> `completed` or
+`failed`. The `scheduled` job status and delayed delivery are planned for
+Phase 3. Job-level `failed` is reserved in the schema but is not
+currently emitted; exhausted jobs become `dead`. Clients must not be
+allowed to arbitrarily set internal execution states.
 
 ## 7. Reliability model
 
@@ -184,12 +190,23 @@ execution.
 A worker may complete a side effect and crash before acknowledging the
 message. The message can then be delivered again. Therefore:
 
+Implemented protections:
+
+-   Workers use bounded execution leases and pending-message visibility
+    timeouts.
+-   Acknowledgement happens only after durable outcome recording.
+-   Abandoned pending messages are reclaimable via consumer-group
+    pending-entry recovery.
+-   Attempt failures are recorded durably; bounded retries are dispatched
+    through the outbox and exhausted jobs become `dead`.
+
+Remaining requirements:
+
 -   Handlers should be idempotent where possible.
 -   Relay should support idempotency keys for job submission.
--   Workers should use bounded execution leases or visibility timeouts.
--   Acknowledgement must follow durable outcome recording.
--   Abandoned pending messages must be reclaimable.
--   Retry and dead-letter transitions must be explicit and observable.
+-   Retry backoff and dead-letter policies should be explicit and
+    observable.
+-   Scheduled and delayed jobs should flow through the same dispatch path.
 
 ### Transactional outbox
 
@@ -206,6 +223,19 @@ A publisher reads unpublished outbox events, sends them to Redis, and
 records publication progress. Publishing may happen more than once, so
 consumers must tolerate duplicate messages.
 
+The current queue transport uses the `relay:jobs` stream and the
+`relay-workers` consumer group. Messages contain the job ID; workers load
+the authoritative job record from PostgreSQL before executing it.
+
+Workers claim a job by atomically creating an attempt and moving it to
+`processing`. A processing job whose attempt lease has expired can be
+claimed again, and the expired attempt is recorded as failed. Handler
+failures are recorded as failed attempts: jobs return to `pending` with
+a new outbox dispatch event until `max_attempts` is reached, after which
+they move to `dead`. Pending queue messages idle longer than the
+visibility timeout are reclaimed with `XAUTOCLAIM`. Worker heartbeats
+are stored as expiring Redis keys keyed by worker ID.
+
 ### Redis is not the source of truth
 
 PostgreSQL owns durable job state and execution history. Redis Streams
@@ -216,7 +246,8 @@ reconcile transport state with durable database state.
 
 -   API instances can scale horizontally behind a reverse proxy.
 -   Worker instances can scale independently from API instances.
--   Each worker uses a bounded goroutine pool.
+-   Each worker uses a bounded goroutine pool sized by
+    `WORKER_CONCURRENCY`.
 -   Queue-level concurrency limits should be enforced centrally or
     through carefully designed distributed coordination.
 -   Database connection pools must be sized against the total number of
@@ -227,21 +258,30 @@ worker processes.
 
 ## 9. Security boundaries
 
+Current controls:
+
+-   Enforce a 1 MiB request body limit on job creation.
+-   Validate queue and task identifiers, payload JSON, and enum ranges.
+-   Structured logs include job, queue, attempt, and worker identifiers
+    where available and do not log full job payloads by default.
+-   Database errors are not exposed to API clients.
+
 Planned security controls:
 
 -   Project-scoped API keys.
 -   Store only hashed API key material.
 -   Revoke and rotate keys.
--   Enforce payload size limits.
--   Validate queue and task identifiers.
 -   Apply per-project rate limits and quotas.
--   Never log secrets or unrestricted sensitive payloads.
 -   Use TLS and managed secrets in hosted environments.
 
-The Phase 1 development API does not yet provide authentication and must
+The current development API does not yet provide authentication and must
 not be treated as safe for public exposure.
 
 ## 10. Observability
+
+Structured JSON logs currently cover API startup and shutdown, HTTP
+requests, outbox publication counts and errors, worker lifecycle and
+heartbeats, job attempts, and outcome persistence failures.
 
 Planned metrics include:
 
@@ -253,8 +293,8 @@ Planned metrics include:
 -   Redis pending-entry count.
 -   Database connection pool usage.
 
-Logs should be structured and include job ID, queue, attempt number, and
-worker ID where available. Avoid logging full job payloads by default.
+Logs include job ID, queue, task name, attempt number, and worker ID
+where available. Avoid logging full job payloads by default.
 
 ## 11. Architecture evolution
 

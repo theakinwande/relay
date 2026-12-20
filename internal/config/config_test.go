@@ -18,6 +18,11 @@ func clearEnv(t *testing.T) {
 		"REDIS_PASSWORD",
 		"REDIS_DB",
 		"SHUTDOWN_TIMEOUT",
+		"WORKER_CONCURRENCY",
+		"WORKER_HANDLER_TIMEOUT",
+		"WORKER_VISIBILITY_TIMEOUT",
+		"WORKER_HEARTBEAT_INTERVAL",
+		"OUTBOX_POLL_INTERVAL",
 	}
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
@@ -55,6 +60,21 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.ShutdownTimeout != 10*time.Second {
 		t.Errorf("ShutdownTimeout = %v, want 10s", cfg.ShutdownTimeout)
+	}
+	if cfg.WorkerConcurrency != 4 {
+		t.Errorf("WorkerConcurrency = %d, want 4", cfg.WorkerConcurrency)
+	}
+	if cfg.WorkerHandlerTimeout != 30*time.Second {
+		t.Errorf("WorkerHandlerTimeout = %v, want 30s", cfg.WorkerHandlerTimeout)
+	}
+	if cfg.WorkerVisibilityTimeout != 60*time.Second {
+		t.Errorf("WorkerVisibilityTimeout = %v, want 60s", cfg.WorkerVisibilityTimeout)
+	}
+	if cfg.WorkerHeartbeatInterval != 10*time.Second {
+		t.Errorf("WorkerHeartbeatInterval = %v, want 10s", cfg.WorkerHeartbeatInterval)
+	}
+	if cfg.OutboxPollInterval != 500*time.Millisecond {
+		t.Errorf("OutboxPollInterval = %v, want 500ms", cfg.OutboxPollInterval)
 	}
 }
 
@@ -126,6 +146,39 @@ func TestLoadValidationErrors(t *testing.T) {
 				"DATABASE_URL":     "postgres://localhost:5432/relay",
 			},
 			wantSub: "invalid SHUTDOWN_TIMEOUT",
+		},
+		{
+			name: "worker concurrency zero",
+			env: map[string]string{
+				"WORKER_CONCURRENCY": "0",
+				"DATABASE_URL":       "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_CONCURRENCY",
+		},
+		{
+			name: "worker concurrency above max",
+			env: map[string]string{
+				"WORKER_CONCURRENCY": "257",
+				"DATABASE_URL":       "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_CONCURRENCY",
+		},
+		{
+			name: "invalid outbox poll interval",
+			env: map[string]string{
+				"OUTBOX_POLL_INTERVAL": "-1s",
+				"DATABASE_URL":         "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid OUTBOX_POLL_INTERVAL",
+		},
+		{
+			name: "visibility timeout not greater than handler timeout",
+			env: map[string]string{
+				"WORKER_HANDLER_TIMEOUT":    "30s",
+				"WORKER_VISIBILITY_TIMEOUT": "30s",
+				"DATABASE_URL":              "postgres://localhost:5432/relay",
+			},
+			wantSub: "WORKER_VISIBILITY_TIMEOUT must be greater than WORKER_HANDLER_TIMEOUT",
 		},
 	}
 

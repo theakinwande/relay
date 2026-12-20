@@ -1,0 +1,383 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"relay/internal/jobs"
+	"relay/internal/queue"
+)
+
+const (
+	defaultReadBlock        = time.Second
+	defaultRecoveryInterval = 5 * time.Second
+	persistTimeout          = 5 * time.Second
+	maxErrorMessageLength   = 4000
+)
+
+type jobStore interface {
+	BeginAttempt(ctx context.Context, jobID string, lease time.Duration) (jobs.Claim, error)
+	CompleteAttempt(ctx context.Context, jobID string, attemptNumber int) error
+	FailAttempt(ctx context.Context, jobID string, attemptNumber int, errorMessage string) error
+}
+
+type messageSource interface {
+	EnsureGroup(ctx context.Context) error
+	Read(ctx context.Context, consumer string, count int64, block time.Duration) ([]queue.Message, error)
+	ClaimStale(ctx context.Context, consumer string, minIdle time.Duration, count int64) ([]queue.Message, error)
+	Ack(ctx context.Context, messageID string) error
+	SetHeartbeat(ctx context.Context, workerID string, payload []byte, ttl time.Duration) error
+	ClearHeartbeat(ctx context.Context, workerID string) error
+}
+
+type Config struct {
+	ID                string
+	Concurrency       int
+	HandlerTimeout    time.Duration
+	VisibilityTimeout time.Duration
+	HeartbeatInterval time.Duration
+	ShutdownTimeout   time.Duration
+}
+
+type Worker struct {
+	store         jobStore
+	source        messageSource
+	registry      *Registry
+	logger        *slog.Logger
+	cfg           Config
+	startedAt     time.Time
+	readBlock     time.Duration
+	recoveryEvery time.Duration
+}
+
+func New(store jobStore, source messageSource, registry *Registry, logger *slog.Logger, cfg Config) (*Worker, error) {
+	if cfg.ID == "" {
+		return nil, errors.New("worker ID is required")
+	}
+	if cfg.Concurrency < 1 {
+		return nil, errors.New("worker concurrency must be at least 1")
+	}
+	if cfg.HandlerTimeout <= 0 {
+		return nil, errors.New("handler timeout must be positive")
+	}
+	if cfg.VisibilityTimeout <= cfg.HandlerTimeout {
+		return nil, errors.New("visibility timeout must be greater than handler timeout")
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		return nil, errors.New("heartbeat interval must be positive")
+	}
+	if cfg.ShutdownTimeout <= 0 {
+		return nil, errors.New("shutdown timeout must be positive")
+	}
+	return &Worker{
+		store:         store,
+		source:        source,
+		registry:      registry,
+		logger:        logger,
+		cfg:           cfg,
+		startedAt:     time.Now().UTC(),
+		readBlock:     defaultReadBlock,
+		recoveryEvery: defaultRecoveryInterval,
+	}, nil
+}
+
+func (w *Worker) Run(ctx context.Context) error {
+	if err := w.source.EnsureGroup(ctx); err != nil {
+		return err
+	}
+
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	defer cancelWork()
+
+	msgCh := make(chan queue.Message, w.cfg.Concurrency)
+	var workers sync.WaitGroup
+	for i := 0; i < w.cfg.Concurrency; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for msg := range msgCh {
+				w.handleMessage(workCtx, msg)
+			}
+		}()
+	}
+
+	heartbeatCtx, cancelHeartbeat := context.WithCancel(context.Background())
+	var heartbeatWG sync.WaitGroup
+	heartbeatWG.Add(1)
+	go func() {
+		defer heartbeatWG.Done()
+		w.heartbeatLoop(heartbeatCtx)
+	}()
+
+	recoveryTicker := time.NewTicker(w.recoveryEvery)
+	defer recoveryTicker.Stop()
+
+	w.logger.Info("worker started",
+		"worker_id", w.cfg.ID,
+		"concurrency", w.cfg.Concurrency,
+		"handler_timeout", w.cfg.HandlerTimeout.String(),
+		"visibility_timeout", w.cfg.VisibilityTimeout.String(),
+	)
+
+readLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			break readLoop
+		case <-recoveryTicker.C:
+			w.recoverStale(ctx, msgCh)
+		default:
+		}
+
+		messages, err := w.source.Read(ctx, w.cfg.ID, int64(w.cfg.Concurrency), w.readBlock)
+		if err != nil {
+			if ctx.Err() != nil {
+				break readLoop
+			}
+			w.logger.Error("failed to read queue messages", "worker_id", w.cfg.ID, "error", err)
+			if !sleepContext(ctx, time.Second) {
+				break readLoop
+			}
+			continue
+		}
+
+		for _, msg := range messages {
+			select {
+			case msgCh <- msg:
+			case <-ctx.Done():
+				break readLoop
+			}
+		}
+	}
+
+	close(msgCh)
+	cancelHeartbeat()
+	heartbeatWG.Wait()
+
+	drained := make(chan struct{})
+	go func() {
+		workers.Wait()
+		close(drained)
+	}()
+
+	select {
+	case <-drained:
+	case <-time.After(w.cfg.ShutdownTimeout):
+		w.logger.Warn("worker shutdown timed out; canceling in-flight handlers", "worker_id", w.cfg.ID)
+		cancelWork()
+		select {
+		case <-drained:
+		case <-time.After(persistTimeout):
+			w.logger.Warn("in-flight handlers did not stop after cancellation", "worker_id", w.cfg.ID)
+		}
+	}
+
+	clearCtx, cancelClear := context.WithTimeout(context.Background(), persistTimeout)
+	defer cancelClear()
+	if err := w.source.ClearHeartbeat(clearCtx, w.cfg.ID); err != nil {
+		w.logger.Warn("failed to clear worker heartbeat", "worker_id", w.cfg.ID, "error", err)
+	}
+
+	w.logger.Info("worker stopped", "worker_id", w.cfg.ID)
+	return nil
+}
+
+func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
+	if !jobs.IsValidUUID(msg.JobID) {
+		w.logger.Warn("discarding malformed queue message", "worker_id", w.cfg.ID, "message_id", msg.ID)
+		w.ack(msg.ID)
+		return
+	}
+
+	claimCtx, cancelClaim := context.WithTimeout(baseCtx, persistTimeout)
+	claim, err := w.store.BeginAttempt(claimCtx, msg.JobID, w.cfg.VisibilityTimeout)
+	cancelClaim()
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotRunnable) || errors.Is(err, jobs.ErrNotFound) {
+			w.ack(msg.ID)
+			return
+		}
+		w.logger.Error("failed to claim job",
+			"worker_id", w.cfg.ID,
+			"job_id", msg.JobID,
+			"message_id", msg.ID,
+			"error", err,
+		)
+		return
+	}
+
+	handler, ok := w.registry.Get(claim.Job.TaskName)
+	var handlerErr error
+	if !ok {
+		handlerErr = fmt.Errorf("no handler registered for task %q", claim.Job.TaskName)
+	} else {
+		handlerCtx, cancelHandler := context.WithTimeout(baseCtx, w.cfg.HandlerTimeout)
+		handlerErr = executeHandler(handlerCtx, handler, claim.Job)
+		cancelHandler()
+	}
+
+	if err := w.recordOutcome(claim, handlerErr); err != nil {
+		w.logger.Error("failed to record job outcome; leaving message pending",
+			"worker_id", w.cfg.ID,
+			"job_id", claim.Job.ID,
+			"attempt", claim.AttemptNumber,
+			"message_id", msg.ID,
+			"error", err,
+		)
+		return
+	}
+	w.ack(msg.ID)
+}
+
+func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
+	defer cancel()
+
+	if handlerErr != nil {
+		if err := w.store.FailAttempt(ctx, claim.Job.ID, claim.AttemptNumber, truncateError(handlerErr)); err != nil {
+			if errors.Is(err, jobs.ErrAttemptNotActive) {
+				w.logger.Warn("ignoring outcome for superseded attempt",
+					"worker_id", w.cfg.ID,
+					"job_id", claim.Job.ID,
+					"attempt", claim.AttemptNumber,
+				)
+				return nil
+			}
+			return err
+		}
+		w.logger.Warn("job attempt failed",
+			"worker_id", w.cfg.ID,
+			"job_id", claim.Job.ID,
+			"queue", claim.Job.Queue,
+			"task_name", claim.Job.TaskName,
+			"attempt", claim.AttemptNumber,
+			"max_attempts", claim.Job.MaxAttempts,
+			"error", handlerErr,
+		)
+		return nil
+	}
+
+	if err := w.store.CompleteAttempt(ctx, claim.Job.ID, claim.AttemptNumber); err != nil {
+		if errors.Is(err, jobs.ErrAttemptNotActive) {
+			w.logger.Warn("ignoring outcome for superseded attempt",
+				"worker_id", w.cfg.ID,
+				"job_id", claim.Job.ID,
+				"attempt", claim.AttemptNumber,
+			)
+			return nil
+		}
+		return err
+	}
+	w.logger.Info("job completed",
+		"worker_id", w.cfg.ID,
+		"job_id", claim.Job.ID,
+		"queue", claim.Job.Queue,
+		"task_name", claim.Job.TaskName,
+		"attempt", claim.AttemptNumber,
+	)
+	return nil
+}
+
+func (w *Worker) ack(messageID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
+	defer cancel()
+	if err := w.source.Ack(ctx, messageID); err != nil {
+		w.logger.Warn("failed to acknowledge queue message",
+			"worker_id", w.cfg.ID,
+			"message_id", messageID,
+			"error", err,
+		)
+	}
+}
+
+func (w *Worker) recoverStale(ctx context.Context, msgCh chan<- queue.Message) {
+	messages, err := w.source.ClaimStale(ctx, w.cfg.ID, w.cfg.VisibilityTimeout, int64(w.cfg.Concurrency))
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Error("failed to recover pending queue messages", "worker_id", w.cfg.ID, "error", err)
+		}
+		return
+	}
+	if len(messages) > 0 {
+		w.logger.Info("recovered pending queue messages", "worker_id", w.cfg.ID, "count", len(messages))
+	}
+	for _, msg := range messages {
+		select {
+		case msgCh <- msg:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (w *Worker) heartbeatLoop(ctx context.Context) {
+	interval := w.cfg.HeartbeatInterval
+	ttl := interval * 3
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+
+	setHeartbeat := func() {
+		payload, err := json.Marshal(struct {
+			WorkerID    string    `json:"worker_id"`
+			Concurrency int       `json:"concurrency"`
+			StartedAt   time.Time `json:"started_at"`
+		}{
+			WorkerID:    w.cfg.ID,
+			Concurrency: w.cfg.Concurrency,
+			StartedAt:   w.startedAt,
+		})
+		if err != nil {
+			return
+		}
+		if err := w.source.SetHeartbeat(ctx, w.cfg.ID, payload, ttl); err != nil && ctx.Err() == nil {
+			w.logger.Warn("failed to set worker heartbeat", "worker_id", w.cfg.ID, "error", err)
+		}
+	}
+
+	setHeartbeat()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			setHeartbeat()
+		}
+	}
+}
+
+func executeHandler(ctx context.Context, handler Handler, job jobs.Job) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("handler panic: %v", recovered)
+		}
+	}()
+	return handler(ctx, job)
+}
+
+func truncateError(err error) string {
+	msg := err.Error()
+	runes := []rune(msg)
+	if len(runes) <= maxErrorMessageLength {
+		return msg
+	}
+	return string(runes[:maxErrorMessageLength])
+}
+
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}

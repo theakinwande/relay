@@ -12,13 +12,18 @@ import (
 )
 
 type Config struct {
-	AppEnv          string
-	AppPort         int
-	DatabaseURL     string
-	RedisAddr       string
-	RedisPassword   string
-	RedisDB         int
-	ShutdownTimeout time.Duration
+	AppEnv                  string
+	AppPort                 int
+	DatabaseURL             string
+	RedisAddr               string
+	RedisPassword           string
+	RedisDB                 int
+	ShutdownTimeout         time.Duration
+	WorkerConcurrency       int
+	WorkerHandlerTimeout    time.Duration
+	WorkerVisibilityTimeout time.Duration
+	WorkerHeartbeatInterval time.Duration
+	OutboxPollInterval      time.Duration
 }
 
 func (c Config) Addr() string {
@@ -49,11 +54,16 @@ func loadFrom(dotEnvPath string) (Config, error) {
 
 	var errs []error
 	cfg := Config{
-		AppEnv:          lookupOrDefault(lookup, "APP_ENV", "development"),
-		AppPort:         8080,
-		RedisAddr:       lookupOrDefault(lookup, "REDIS_ADDR", "localhost:6379"),
-		RedisDB:         0,
-		ShutdownTimeout: 10 * time.Second,
+		AppEnv:                  lookupOrDefault(lookup, "APP_ENV", "development"),
+		AppPort:                 8080,
+		RedisAddr:               lookupOrDefault(lookup, "REDIS_ADDR", "localhost:6379"),
+		RedisDB:                 0,
+		ShutdownTimeout:         10 * time.Second,
+		WorkerConcurrency:       4,
+		WorkerHandlerTimeout:    30 * time.Second,
+		WorkerVisibilityTimeout: 60 * time.Second,
+		WorkerHeartbeatInterval: 10 * time.Second,
+		OutboxPollInterval:      500 * time.Millisecond,
 	}
 
 	if val, ok := lookup("DATABASE_URL"); ok {
@@ -106,6 +116,38 @@ func loadFrom(dotEnvPath string) (Config, error) {
 		} else {
 			cfg.ShutdownTimeout = timeout
 		}
+	}
+
+	if raw, ok := lookup("WORKER_CONCURRENCY"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		concurrency, err := strconv.Atoi(trimmed)
+		if err != nil || concurrency < 1 || concurrency > 256 {
+			errs = append(errs, fmt.Errorf("invalid WORKER_CONCURRENCY %q: must be an integer between 1 and 256", trimmed))
+		} else {
+			cfg.WorkerConcurrency = concurrency
+		}
+	}
+
+	durationSetting := func(key string, target *time.Duration) {
+		raw, ok := lookup(key)
+		if !ok || strings.TrimSpace(raw) == "" {
+			return
+		}
+		trimmed := strings.TrimSpace(raw)
+		value, err := time.ParseDuration(trimmed)
+		if err != nil || value <= 0 {
+			errs = append(errs, fmt.Errorf("invalid %s %q: must be a positive duration", key, trimmed))
+			return
+		}
+		*target = value
+	}
+	durationSetting("WORKER_HANDLER_TIMEOUT", &cfg.WorkerHandlerTimeout)
+	durationSetting("WORKER_VISIBILITY_TIMEOUT", &cfg.WorkerVisibilityTimeout)
+	durationSetting("WORKER_HEARTBEAT_INTERVAL", &cfg.WorkerHeartbeatInterval)
+	durationSetting("OUTBOX_POLL_INTERVAL", &cfg.OutboxPollInterval)
+
+	if cfg.WorkerVisibilityTimeout <= cfg.WorkerHandlerTimeout {
+		errs = append(errs, errors.New("WORKER_VISIBILITY_TIMEOUT must be greater than WORKER_HANDLER_TIMEOUT"))
 	}
 
 	if len(errs) > 0 {

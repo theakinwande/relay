@@ -1,6 +1,11 @@
 # Local environment files
 .env
-.env.local
+.env.*
+!.env.example
+
+# Local agent instructions
+/AGENTS.md
+/go-deslop.md
 
 # Built binaries
 /bin/
@@ -10,7 +15,11 @@
 
 # Go test/coverage artifacts
 coverage.out
+coverage.html
 *.test
+
+# Local logs
+*.log
 
 # OS/editor files
 .DS_Store

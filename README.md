@@ -5,10 +5,12 @@ designed to let applications submit asynchronous work, distribute
 execution across independent workers, recover from failures, and monitor
 job lifecycles.
 
-> Current status: **Phase 1 --- foundation and job submission API.** The
-> API persists jobs in PostgreSQL. Redis, worker execution, scheduling,
-> authentication, and the transactional outbox are planned but are not
-> implemented in this phase.
+> Current status: **Phase 2 --- reliable dispatch and worker execution.**
+> The API persists jobs and outbox events transactionally in PostgreSQL.
+> A publisher loop sends outbox events to Redis Streams, and a separate
+> worker process consumes them, records attempts, and executes registered
+> task handlers. Retry backoff, scheduling, authentication, and the Go SDK
+> are later phases.
 
 ## Project goals
 
@@ -34,7 +36,7 @@ job lifecycles.
 
   Database driver                     pgx
 
-  Queue transport                     Redis Streams (planned)
+  Queue transport                     Redis Streams
 
   First SDK                           Go SDK
 
@@ -54,17 +56,17 @@ decisions.
 .
 ├── cmd/
 │   ├── api/             # HTTP API process
-│   ├── worker/          # Worker process (later phase)
-│   └── scheduler/       # Scheduler process (later phase)
+│   └── worker/          # Worker and outbox publisher process
 ├── internal/
 │   ├── config/
 │   ├── database/
 │   ├── http/
-│   └── jobs/
+│   ├── jobs/
+│   ├── outbox/
+│   ├── queue/
+│   └── worker/
 ├── migrations/
-├── deployments/
 ├── docs/
-├── tests/
 ├── Dockerfile
 ├── docker-compose.yml
 ├── Makefile
@@ -73,7 +75,7 @@ decisions.
 
 ## Requirements
 
--   Go 1.25 or later
+-   Go 1.26 or later
 -   Docker Engine
 -   Docker Compose v2
 -   Git
@@ -125,13 +127,17 @@ go install github.com/pressly/goose/v3/cmd/goose@latest
     make migrate-up
     ```
 
-7.  Start the API.
+7.  Start the API and worker in separate terminals.
 
     ``` bash
     make run
+    make run-worker
     ```
 
-The API listens on `http://localhost:8080` by default.
+The API listens on `http://localhost:8080` by default. The worker process
+also runs the transactional outbox publisher and registers a built-in
+`noop` task handler for local verification. Real task handlers are
+registered in `cmd/worker`.
 
 ## API quick start
 
@@ -154,7 +160,7 @@ curl -i -X POST http://localhost:8080/v1/jobs \
   -H 'Content-Type: application/json' \
   -d '{
     "queue": "emails",
-    "task_name": "send_welcome_email",
+    "task_name": "noop",
     "payload": {
       "email": "developer@example.com",
       "name": "Developer"
@@ -164,7 +170,8 @@ curl -i -X POST http://localhost:8080/v1/jobs \
   }'
 ```
 
-Copy the returned `id`, then retrieve the job:
+With the worker running, the job is published from the outbox, executed,
+and moved to `completed`. Copy the returned `id`, then retrieve the job:
 
 ``` bash
 curl -i http://localhost:8080/v1/jobs/JOB_UUID
@@ -179,7 +186,9 @@ behaviour.
 make infra-up       # Start PostgreSQL and Redis
 make infra-down     # Stop infrastructure
 make run            # Run the API
+make run-worker     # Run the worker and outbox publisher
 make build          # Build the API binary
+make build-worker   # Build the worker binary
 make test           # Run tests with the race detector
 make vet            # Run go vet
 make migrate-up     # Apply database migrations
@@ -200,24 +209,28 @@ make tidy           # Tidy Go dependencies
 -   [x] Health and readiness endpoints
 -   [x] Strict startup configuration validation
 -   [x] Structured logging and request IDs
--   [x] Unit tests for config, validation, and HTTP handlers (PostgreSQL repository integration test requires `RELAY_TEST_DATABASE_URL`)
+-   [x] Unit tests for config, validation, and HTTP handlers
+-   [x] Transactional outbox and publisher
+-   [x] Redis Streams producer and consumer groups
+-   [x] Worker process, task-handler registry, and bounded worker pool
+-   [x] Durable attempt records and acknowledgement after outcome persistence
+-   [x] Pending-message recovery, worker heartbeats, and graceful shutdown
+-   [x] Integration tests for PostgreSQL repository, outbox publisher, Redis queue, and multiple workers (require `RELAY_TEST_DATABASE_URL` and `RELAY_TEST_REDIS_ADDR`)
 -   [ ] Authentication and API keys
 -   [ ] Job listing and pagination
 -   [ ] Request idempotency implementation
--   [ ] Transactional outbox
--   [ ] Redis Streams publisher and consumers
--   [ ] Worker execution and recovery
+-   [ ] Exponential retry backoff and dead-letter policies
 -   [ ] Scheduling and recurring jobs
 -   [ ] Go SDK
 -   [ ] Dashboard and metrics
 
 ## Development notes
 
-This is an actively developed project. The current API is a foundation,
-not a production-ready hosted service. Do not expose the local
-development credentials or deploy the current API publicly without
-adding authentication, stricter configuration validation, operational
-safeguards, and production secrets management.
+This is an actively developed project. The current API and worker are a
+functional foundation, not a production-ready hosted service. Do not
+expose the local development credentials or deploy the current processes
+publicly without adding authentication, operational safeguards, metrics,
+and production secrets management.
 
 Read [Development Guide](docs/DEVELOPMENT.md) before contributing and
 [Roadmap](docs/ROADMAP.md) for the planned implementation sequence.
