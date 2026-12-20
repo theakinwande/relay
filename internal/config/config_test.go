@@ -22,7 +22,21 @@ func clearEnv(t *testing.T) {
 		"WORKER_HANDLER_TIMEOUT",
 		"WORKER_VISIBILITY_TIMEOUT",
 		"WORKER_HEARTBEAT_INTERVAL",
+		"WORKER_RECOVERY_INTERVAL",
+		"WORKER_RETRY_BASE_DELAY",
+		"WORKER_RETRY_MAX_DELAY",
 		"OUTBOX_POLL_INTERVAL",
+		"WORKER_RETRY_JITTER",
+		"RECONCILE_INTERVAL",
+		"RECONCILE_STALE_AFTER",
+		"RECONCILE_BATCH_SIZE",
+		"RETENTION_COMPLETED",
+		"RETENTION_FAILED",
+		"RETENTION_DEAD",
+		"RETENTION_CANCELED",
+		"CLEANUP_INTERVAL",
+		"CLEANUP_BATCH_SIZE",
+		"RELAY_BOOTSTRAP_TOKEN",
 	}
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
@@ -72,6 +86,24 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.WorkerHeartbeatInterval != 10*time.Second {
 		t.Errorf("WorkerHeartbeatInterval = %v, want 10s", cfg.WorkerHeartbeatInterval)
+	}
+	if cfg.WorkerRecoveryInterval != 5*time.Second {
+		t.Errorf("WorkerRecoveryInterval = %v, want 5s", cfg.WorkerRecoveryInterval)
+	}
+	if cfg.WorkerRetryBaseDelay != time.Second {
+		t.Errorf("WorkerRetryBaseDelay = %v, want 1s", cfg.WorkerRetryBaseDelay)
+	}
+	if cfg.WorkerRetryMaxDelay != 5*time.Minute {
+		t.Errorf("WorkerRetryMaxDelay = %v, want 5m", cfg.WorkerRetryMaxDelay)
+	}
+	if cfg.WorkerRetryJitter != 0.2 {
+		t.Errorf("WorkerRetryJitter = %v, want 0.2", cfg.WorkerRetryJitter)
+	}
+	if cfg.ReconcileStaleAfter != 5*time.Minute || cfg.ReconcileInterval != 30*time.Second || cfg.ReconcileBatchSize != 100 {
+		t.Errorf("reconcile defaults = %v/%v/%d", cfg.ReconcileStaleAfter, cfg.ReconcileInterval, cfg.ReconcileBatchSize)
+	}
+	if cfg.RetentionCompleted != 168*time.Hour || cfg.RetentionDead != 720*time.Hour || cfg.CleanupBatchSize != 100 {
+		t.Errorf("retention defaults = %v/%v batch %d", cfg.RetentionCompleted, cfg.RetentionDead, cfg.CleanupBatchSize)
 	}
 	if cfg.OutboxPollInterval != 500*time.Millisecond {
 		t.Errorf("OutboxPollInterval = %v, want 500ms", cfg.OutboxPollInterval)
@@ -180,6 +212,63 @@ func TestLoadValidationErrors(t *testing.T) {
 			},
 			wantSub: "WORKER_VISIBILITY_TIMEOUT must be greater than WORKER_HANDLER_TIMEOUT",
 		},
+		{
+			name: "invalid recovery interval",
+			env: map[string]string{
+				"WORKER_RECOVERY_INTERVAL": "0s",
+				"DATABASE_URL":             "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_RECOVERY_INTERVAL",
+		},
+		{
+			name: "invalid retry base delay",
+			env: map[string]string{
+				"WORKER_RETRY_BASE_DELAY": "0s",
+				"DATABASE_URL":            "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_RETRY_BASE_DELAY",
+		},
+		{
+			name: "jitter above max",
+			env: map[string]string{
+				"WORKER_RETRY_JITTER": "1.5",
+				"DATABASE_URL":        "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_RETRY_JITTER",
+		},
+		{
+			name: "jitter negative",
+			env: map[string]string{
+				"WORKER_RETRY_JITTER": "-0.1",
+				"DATABASE_URL":        "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_RETRY_JITTER",
+		},
+		{
+			name: "reconcile stale not greater than visibility",
+			env: map[string]string{
+				"RECONCILE_STALE_AFTER": "30s",
+				"DATABASE_URL":          "postgres://localhost:5432/relay",
+			},
+			wantSub: "RECONCILE_STALE_AFTER must be greater than WORKER_VISIBILITY_TIMEOUT",
+		},
+		{
+			name: "negative retention",
+			env: map[string]string{
+				"RETENTION_DEAD": "-1h",
+				"DATABASE_URL":   "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid RETENTION_DEAD",
+		},
+		{
+			name: "retry max below base",
+			env: map[string]string{
+				"WORKER_RETRY_BASE_DELAY": "2s",
+				"WORKER_RETRY_MAX_DELAY":  "1s",
+				"DATABASE_URL":            "postgres://localhost:5432/relay",
+			},
+			wantSub: "WORKER_RETRY_MAX_DELAY must be greater than or equal to WORKER_RETRY_BASE_DELAY",
+		},
 	}
 
 	for _, tc := range tests {
@@ -286,5 +375,54 @@ func TestParseDotEnvErrors(t *testing.T) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestBootstrapTokenStrength(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("RELAY_BOOTSTRAP_TOKEN", "short")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "RELAY_BOOTSTRAP_TOKEN must be at least 16 characters") {
+		t.Fatalf("short bootstrap token err = %v", err)
+	}
+
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("RELAY_BOOTSTRAP_TOKEN", "a-sufficiently-long-token")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("valid bootstrap token: %v", err)
+	}
+	if cfg.BootstrapToken != "a-sufficiently-long-token" {
+		t.Fatalf("BootstrapToken = %q", cfg.BootstrapToken)
+	}
+}
+
+func TestRateLimitAndQuotaDefaultsValidation(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimitRequests != 600 || cfg.RateLimitWindow != time.Minute {
+		t.Fatalf("rate defaults = %d/%v", cfg.RateLimitRequests, cfg.RateLimitWindow)
+	}
+	if cfg.QuotaMaxActiveJobs != 0 || cfg.QuotaMaxQueues != 0 || cfg.QuotaMaxAPIKeys != 0 {
+		t.Fatalf("quota defaults = %d/%d/%d, want unlimited (0)", cfg.QuotaMaxActiveJobs, cfg.QuotaMaxQueues, cfg.QuotaMaxAPIKeys)
+	}
+
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("QUOTA_MAX_ACTIVE_JOBS", "-1")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "invalid QUOTA_MAX_ACTIVE_JOBS") {
+		t.Fatalf("negative quota err = %v", err)
+	}
+
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("RATE_LIMIT_WINDOW", "0s")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "invalid RATE_LIMIT_WINDOW") {
+		t.Fatalf("zero window err = %v", err)
 	}
 }

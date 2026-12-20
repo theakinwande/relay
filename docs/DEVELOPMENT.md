@@ -86,8 +86,71 @@ Environment variables supplied by the process environment take precedence.
                                                   interval; keys expire
                                                   after three intervals
 
+  `WORKER_RECOVERY_INTERVAL` `5s`                 Interval for reclaiming stale
+                                                  queue messages and recovering
+                                                  stale `processing` jobs
+
+  `WORKER_RETRY_BASE_DELAY` `1s`                  Exponential retry backoff base
+                                                  delay after a failed attempt
+
+  `WORKER_RETRY_MAX_DELAY` `5m`                   Maximum retry backoff delay;
+                                                  must be greater than or equal
+                                                  to `WORKER_RETRY_BASE_DELAY`
+
+  `WORKER_RETRY_JITTER`   `0.2`                   Retry jitter fraction
+                                                  (0--1); delays stay within
+                                                  base/max bounds
+
+  `RECONCILE_INTERVAL`    `30s`                   Interval for reconciling
+                                                  stranded pending jobs
+
+  `RECONCILE_STALE_AFTER` `5m`                    Age after which a pending
+                                                  job with no unpublished
+                                                  dispatch event is redispatched;
+                                                  must exceed visibility timeout
+
+  `RECONCILE_BATCH_SIZE`  `100`                   Max stranded jobs redispatched
+                                                  per reconciliation pass
+
+  `RETENTION_COMPLETED`   `168h`                  Retention for completed jobs
+                                                  (0s disables cleanup)
+
+  `RETENTION_FAILED`      `720h`                  Retention for failed jobs
+
+  `RETENTION_DEAD`        `720h`                  Retention for dead jobs
+
+  `RETENTION_CANCELED`    `168h`                  Retention for canceled jobs
+
+  `CLEANUP_INTERVAL`      `1h`                    Background cleanup interval
+
+  `CLEANUP_BATCH_SIZE`    `100`                   Max jobs deleted per cleanup pass
+
+  `RATE_LIMIT_REQUESTS_PER_WINDOW` `600`           Requests per project/IP
+                                                  per window (0 disables)
+
+  `RATE_LIMIT_WINDOW`     `1m`                    Fixed rate-limit window
+
+  `QUOTA_MAX_ACTIVE_JOBS` `0`                     Global default max active
+                                                  (pending+scheduled+processing)
+                                                  jobs per project; 0 = unlimited;
+                                                  per-project column overrides
+
+  `QUOTA_MAX_QUEUES`      `0`                     Global default max queues
+                                                  per project; 0 = unlimited
+
+  `QUOTA_MAX_API_KEYS`    `0`                     Global default max active
+                                                  API keys per project; 0 = unlimited
+
+  `RELAY_BOOTSTRAP_TOKEN` Empty                   Bootstrap secret for
+                                                  admin provisioning
+                                                  endpoints; minimum 16
+                                                  chars when set, admin
+                                                  routes return 404 while
+                                                  unset. Never log it.
+
   `OUTBOX_POLL_INTERVAL`  `500ms`                 Outbox publisher polling
-                                                  interval
+                                                  interval; also promotes due
+                                                  scheduled jobs and retries
   -----------------------------------------------------------------------
 
 Never commit `.env`. The credentials in `.env.example` and Compose are
@@ -144,8 +207,53 @@ go test -race ./...
 ```
 
 The repository and outbox tests require PostgreSQL; the queue client test
-requires Redis; the multiple-worker integration test requires both. Apply
+requires Redis; the worker integration tests require both. Apply
 migrations before running the database-backed tests.
+
+Phase 3 integration tests cover idempotent and concurrent submission,
+scheduled/retry promotion, exponential backoff scheduling, stale lease
+and stuck-job recovery, duplicate delivery protection, dead-letter
+attempt history, and retry exhaustion. Unit tests cover retry policy
+calculation, permanent error propagation, Redis read interruption
+handling, and worker recovery ticks.
+
+## Operational behaviour
+
+-   `POST /v1/jobs` accepts optional `scheduled_at` and
+    `idempotency_key` fields. Future timestamps create `scheduled` jobs;
+    due jobs are promoted by the outbox publisher.
+-   Failed attempts with remaining attempts move to `scheduled` with
+    exponential backoff (`base * 2^(attempt-1)`, capped at
+    `WORKER_RETRY_MAX_DELAY`). Exhausted attempts, missing handlers, and
+    handler panics move to `dead`.
+-   Stale `processing` jobs are failed and retried or dead-lettered after
+    the visibility timeout via database-backed recovery; pending Redis
+    messages are also reclaimed with `XAUTOCLAIM`.
+-   Use `GET /v1/jobs` and `GET /v1/jobs/{id}/attempts` to inspect
+    queues, dead jobs, and persisted failure messages.
+-   Duplicate delivery and lease-expiry re-execution are still possible.
+    Handlers with external side effects must be idempotent.
+-   If Redis loses a message after outbox publication, the publisher
+    eventually redispatches the stranded `pending` job once its last
+    dispatch is older than `RECONCILE_STALE_AFTER`.
+-   Retry delays are jittered by `WORKER_RETRY_JITTER` and always clamped
+    to the configured base/max bounds.
+-   `POST /v1/jobs/{id}/cancel` cancels pending/scheduled jobs immediately
+    and cooperatively cancels processing handlers via context. It cannot
+    reverse external side effects already performed.
+-   Queue configuration (`PUT /v1/queues/{name}`) can cap cross-worker
+    concurrency, set a default `max_attempts`, and override retry delays.
+-   Provision the first project and API key with the bootstrap token
+    (see API docs), then use `Authorization: Bearer <api_key>` for all
+    `/v1` calls. The Go SDK is `github.com/theakinwande/relay/sdk`.
+-   Rate limiting is fixed-window in Redis (per IP pre-auth, per project
+    post-auth) and fails open if Redis is unavailable. Quotas return
+    `429` with code `quota_exceeded`; idempotent replays and key rotation
+    work at quota boundaries. The SDK retries 429s only when explicitly
+    configured, and job submissions only with an idempotency key.
+-   Background cleanup deletes only terminal jobs older than their
+    retention period; it never deletes pending, scheduled, or processing
+    jobs, and retains their attempt history while the job is retained.
 
 ## Database inspection
 
@@ -160,7 +268,8 @@ SELECT id, name, created_at
 FROM queues
 ORDER BY created_at DESC;
 
-SELECT id, task_name, status, priority, created_at
+SELECT id, task_name, status, priority, attempts, max_attempts,
+       scheduled_at, idempotency_key, created_at
 FROM jobs
 ORDER BY created_at DESC;
 

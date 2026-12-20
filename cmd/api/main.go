@@ -10,10 +10,12 @@ import (
 	"syscall"
 	"time"
 
-	"relay/internal/config"
-	"relay/internal/database"
-	relayhttp "relay/internal/http"
-	"relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/auth"
+	"github.com/theakinwande/relay/internal/config"
+	"github.com/theakinwande/relay/internal/database"
+	relayhttp "github.com/theakinwande/relay/internal/http"
+	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/queue"
 )
 
 func main() {
@@ -43,8 +45,15 @@ func run(logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	repo := jobs.NewRepository(pool)
-	handler := relayhttp.NewServer(logger, pool, repo)
+	repo := jobs.NewRepositoryWithQuotas(pool, jobs.Quotas{MaxActiveJobs: cfg.QuotaMaxActiveJobs, MaxQueues: cfg.QuotaMaxQueues})
+	authRepo := auth.NewRepositoryWithQuotas(pool, cfg.QuotaMaxAPIKeys)
+	limiter := queue.NewClient(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	defer func() { _ = limiter.Close() }()
+	handler := relayhttp.NewServer(logger, pool, repo,
+		relayhttp.WithAuth(authRepo, cfg.BootstrapToken),
+		relayhttp.WithKeyManager(authRepo),
+		relayhttp.WithRateLimiter(limiter, cfg.RateLimitRequests, cfg.RateLimitWindow),
+	)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),

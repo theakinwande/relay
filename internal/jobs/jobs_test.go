@@ -5,9 +5,14 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func intPtr(v int) *int {
+	return &v
+}
+
+func strPtr(v string) *string {
 	return &v
 }
 
@@ -26,11 +31,13 @@ func TestCreateRequestValidate(t *testing.T) {
 				Payload:  json.RawMessage(`{"email":"dev@example.com"}`),
 			},
 			want: CreateInput{
-				Queue:       "emails",
-				TaskName:    "send_welcome",
-				Payload:     json.RawMessage(`{"email":"dev@example.com"}`),
-				Priority:    0,
-				MaxAttempts: DefaultMaxAttempts,
+				Queue:    "emails",
+				TaskName: "send_welcome",
+				Payload:  json.RawMessage(`{"email":"dev@example.com"}`),
+				Priority: 0,
+				// Omitted max_attempts resolves to a queue default or
+				// DefaultMaxAttempts in the repository.
+				MaxAttempts: 0,
 			},
 		},
 		{
@@ -66,6 +73,54 @@ func TestCreateRequestValidate(t *testing.T) {
 				Priority:    0,
 				MaxAttempts: 1,
 			},
+		},
+		{
+			name: "valid with scheduled time and idempotency key",
+			req: CreateRequest{
+				Queue:          "emails",
+				TaskName:       "send",
+				Payload:        json.RawMessage(`{}`),
+				ScheduledAt:    timePtr(time.Date(2026, 12, 20, 12, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60))),
+				IdempotencyKey: strPtr("  request-123  "),
+			},
+			want: CreateInput{
+				Queue:          "emails",
+				TaskName:       "send",
+				Payload:        json.RawMessage(`{}`),
+				MaxAttempts:    0,
+				ScheduledAt:    timePtr(time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)),
+				IdempotencyKey: "request-123",
+			},
+		},
+		{
+			name: "empty idempotency key",
+			req: CreateRequest{
+				Queue:          "emails",
+				TaskName:       "send",
+				Payload:        json.RawMessage(`{}`),
+				IdempotencyKey: strPtr("   "),
+			},
+			wantErr: true,
+		},
+		{
+			name: "idempotency key too long",
+			req: CreateRequest{
+				Queue:          "emails",
+				TaskName:       "send",
+				Payload:        json.RawMessage(`{}`),
+				IdempotencyKey: strPtr(strings.Repeat("k", MaxIdempotencyKeyLen+1)),
+			},
+			wantErr: true,
+		},
+		{
+			name: "idempotency key control character",
+			req: CreateRequest{
+				Queue:          "emails",
+				TaskName:       "send",
+				Payload:        json.RawMessage(`{}`),
+				IdempotencyKey: strPtr("bad\nkey"),
+			},
+			wantErr: true,
 		},
 		{
 			name: "empty queue",
@@ -214,11 +269,18 @@ func TestCreateRequestValidate(t *testing.T) {
 				got.TaskName != tc.want.TaskName ||
 				string(got.Payload) != string(tc.want.Payload) ||
 				got.Priority != tc.want.Priority ||
-				got.MaxAttempts != tc.want.MaxAttempts {
+				got.MaxAttempts != tc.want.MaxAttempts ||
+				got.IdempotencyKey != tc.want.IdempotencyKey ||
+				(tc.want.ScheduledAt == nil) != (got.ScheduledAt == nil) ||
+				(tc.want.ScheduledAt != nil && (!got.ScheduledAt.Equal(*tc.want.ScheduledAt) || got.ScheduledAt.Location() != time.UTC)) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
 		})
 	}
+}
+
+func timePtr(v time.Time) *time.Time {
+	return &v
 }
 
 func TestIsValidUUID(t *testing.T) {

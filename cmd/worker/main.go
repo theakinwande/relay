@@ -11,12 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"relay/internal/config"
-	"relay/internal/database"
-	"relay/internal/jobs"
-	"relay/internal/outbox"
-	"relay/internal/queue"
-	"relay/internal/worker"
+	"github.com/theakinwande/relay/internal/config"
+	"github.com/theakinwande/relay/internal/database"
+	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/outbox"
+	"github.com/theakinwande/relay/internal/queue"
+	"github.com/theakinwande/relay/internal/worker"
 )
 
 func main() {
@@ -70,13 +70,26 @@ func run(logger *slog.Logger) error {
 		HandlerTimeout:    cfg.WorkerHandlerTimeout,
 		VisibilityTimeout: cfg.WorkerVisibilityTimeout,
 		HeartbeatInterval: cfg.WorkerHeartbeatInterval,
-		ShutdownTimeout:   cfg.ShutdownTimeout,
+		RecoveryInterval:  cfg.WorkerRecoveryInterval,
+		RetryBaseDelay:    cfg.WorkerRetryBaseDelay,
+		RetryMaxDelay:     cfg.WorkerRetryMaxDelay,
+		RetryJitter:       cfg.WorkerRetryJitter,
+		Retention: jobs.RetentionPolicy{
+			Completed: cfg.RetentionCompleted,
+			Failed:    cfg.RetentionFailed,
+			Dead:      cfg.RetentionDead,
+			Canceled:  cfg.RetentionCanceled,
+		},
+		CleanupInterval:  cfg.CleanupInterval,
+		CleanupBatchSize: cfg.CleanupBatchSize,
+		ShutdownTimeout:  cfg.ShutdownTimeout,
 	})
 	if err != nil {
 		return err
 	}
 
 	publisher := outbox.NewPublisher(pool, q, logger, cfg.OutboxPollInterval)
+	publisher.SetReconciliation(cfg.ReconcileInterval, cfg.ReconcileStaleAfter, cfg.ReconcileBatchSize, true)
 	publisherErrCh := make(chan error, 1)
 	go func() {
 		publisherErrCh <- publisher.Run(runCtx)

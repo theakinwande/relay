@@ -1,0 +1,521 @@
+openapi: 3.1.0
+info:
+  title: Relay API
+  description: |
+    Relay is a distributed job processing platform. Clients submit jobs,
+    workers execute them from Redis Streams, and PostgreSQL remains the
+    durable source of truth. Delivery is at-least-once: handlers must be
+    idempotent for external side effects.
+
+    All `/v1` endpoints require a project API key presented as a Bearer
+    token, except admin provisioning endpoints, which require the
+    server-side bootstrap token instead. Health endpoints are public.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+    description: Local development
+security:
+  - bearerAuth: []
+tags:
+  - name: Jobs
+  - name: Queues
+  - name: API Keys
+  - name: Admin
+  - name: Health
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe (no authentication)
+      security: []
+      responses:
+        '200':
+          description: Process is running
+          content:
+            text/plain:
+              schema: {type: string}
+              example: OK
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe (checks PostgreSQL)
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            text/plain:
+              schema: {type: string}
+              example: READY
+        '503':
+          description: PostgreSQL unavailable
+          content:
+            text/plain:
+              schema: {type: string}
+              example: NOT READY
+  /v1/jobs:
+    post:
+      tags: [Jobs]
+      summary: Submit a job
+      description: |
+        Creates a job and its transactional outbox dispatch event. With an
+        `idempotency_key`, an identical replay returns the existing job
+        (200) and a conflicting reuse returns 409. Future `scheduled_at`
+        values create a `scheduled` job.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SubmitJobRequest'}
+      responses:
+        '201': {$ref: '#/components/responses/JobCreated'}
+        '200': {$ref: '#/components/responses/JobOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/IdempotencyConflict'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    get:
+      tags: [Jobs]
+      summary: List jobs (newest first)
+      parameters:
+        - {$ref: '#/components/parameters/QueueQuery'}
+        - {$ref: '#/components/parameters/StatusQuery'}
+        - {$ref: '#/components/parameters/LimitQuery'}
+        - {$ref: '#/components/parameters/OffsetQuery'}
+      responses:
+        '200':
+          description: Jobs page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListJobsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/jobs/{id}:
+    get:
+      tags: [Jobs]
+      summary: Retrieve a job (project-scoped; other projects get 404)
+      parameters: [{$ref: '#/components/parameters/JobID'}]
+      responses:
+        '200': {$ref: '#/components/responses/JobOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/jobs/{id}/cancel:
+    post:
+      tags: [Jobs]
+      summary: Cancel a job
+      description: |
+        Pending and scheduled jobs are canceled immediately. Processing
+        jobs have their active attempt marked canceled and the worker
+        cooperatively cancels the handler context; a handler outcome
+        cannot overwrite the canceled state. Cancellation cannot reverse
+        external side effects already performed. Canceling an already
+        canceled job is idempotent (200); completed, dead, and failed jobs
+        return 409.
+      parameters: [{$ref: '#/components/parameters/JobID'}]
+      responses:
+        '200': {$ref: '#/components/responses/JobOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/jobs/{id}/attempts:
+    get:
+      tags: [Jobs]
+      summary: List durable attempt history (includes dead-letter failure detail)
+      parameters: [{$ref: '#/components/parameters/JobID'}]
+      responses:
+        '200':
+          description: Attempt history
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListAttemptsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/queues/{name}:
+    get:
+      tags: [Queues]
+      summary: Get queue configuration for the caller's project
+      parameters: [{$ref: '#/components/parameters/QueueName'}]
+      responses:
+        '200':
+          description: Queue configuration
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/QueueConfig'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    put:
+      tags: [Queues]
+      summary: Replace queue configuration (absent/null clears a setting)
+      parameters: [{$ref: '#/components/parameters/QueueName'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/QueueConfigUpdate'}
+      responses:
+        '200':
+          description: Updated queue configuration
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/QueueConfig'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/auth/api-keys:
+    post:
+      tags: [API Keys]
+      summary: Create an API key for the caller's project (plaintext returned once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateAPIKeyRequest'}
+      responses:
+        '201':
+          description: Created; `api_key` plaintext is shown only here
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreatedAPIKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    get:
+      tags: [API Keys]
+      summary: List API key metadata (never secrets or hashes)
+      responses:
+        '200':
+          description: API keys
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListAPIKeysResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/auth/api-keys/{id}/revoke:
+    post:
+      tags: [API Keys]
+      summary: Revoke an API key in the caller's project
+      parameters: [{$ref: '#/components/parameters/APIKeyID'}]
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string, format: uuid}
+                  revoked: {type: boolean, example: true}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/auth/api-keys/{id}/rotate:
+    post:
+      tags: [API Keys]
+      summary: Atomically rotate a key (new key issued, old key revoked)
+      description: |
+        Replacement creation and old-key revocation happen in one
+        transaction; failure leaves the old key valid. The replacement
+        plaintext is returned only once. Body is optional.
+      parameters: [{$ref: '#/components/parameters/APIKeyID'}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateAPIKeyRequest'}
+      responses:
+        '201':
+          description: Rotated key
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreatedAPIKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/admin/projects:
+    post:
+      tags: [Admin]
+      summary: Create a project (bootstrap token required; 404 when unset)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: {type: string, maxLength: 100}
+      responses:
+        '201':
+          description: Created project
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Project'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '409': {$ref: '#/components/responses/ProjectExists'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/admin/projects/{id}/api-keys:
+    post:
+      tags: [Admin]
+      summary: Create the first API key for a project (bootstrap token required)
+      parameters: [{$ref: '#/components/parameters/ProjectID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateAPIKeyRequest'}
+      responses:
+        '201':
+          description: Created; plaintext returned once
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CreatedAPIKey'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Project API key (`rl_live_...`) for /v1 endpoints, or the
+        server-side bootstrap token for /v1/admin endpoints.
+  parameters:
+    JobID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    APIKeyID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    ProjectID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    QueueName:
+      name: name
+      in: path
+      required: true
+      schema: {type: string, maxLength: 100}
+    QueueQuery:
+      name: queue
+      in: query
+      schema: {type: string}
+    StatusQuery:
+      name: status
+      in: query
+      schema: {$ref: '#/components/schemas/JobStatus'}
+    LimitQuery:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    OffsetQuery:
+      name: offset
+      in: query
+      schema: {type: integer, minimum: 0, default: 0}
+  schemas:
+    JobStatus:
+      type: string
+      enum: [pending, scheduled, processing, completed, failed, dead, canceled]
+    SubmitJobRequest:
+      type: object
+      required: [queue, task_name, payload]
+      properties:
+        queue: {type: string, maxLength: 100}
+        task_name: {type: string, maxLength: 255}
+        payload: {description: Any valid non-null JSON value}
+        priority: {type: integer, minimum: 0, maximum: 10, default: 0}
+        max_attempts: {type: integer, minimum: 1, maximum: 20, default: 3}
+        scheduled_at: {type: string, format: date-time}
+        idempotency_key: {type: string, maxLength: 255}
+    Job:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        queue: {type: string}
+        task_name: {type: string}
+        payload: {}
+        status: {$ref: '#/components/schemas/JobStatus'}
+        priority: {type: integer}
+        attempts: {type: integer}
+        max_attempts: {type: integer}
+        scheduled_at: {type: string, format: date-time}
+        idempotency_key: {type: string}
+        finished_at: {type: string, format: date-time}
+        canceled_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    Attempt:
+      type: object
+      properties:
+        attempt_number: {type: integer}
+        status: {type: string, enum: [processing, completed, failed, canceled]}
+        error_message: {type: string, nullable: true}
+        started_at: {type: string, format: date-time}
+        finished_at: {type: string, format: date-time, nullable: true}
+        created_at: {type: string, format: date-time}
+    QueueConfig:
+      type: object
+      properties:
+        name: {type: string}
+        max_concurrency: {type: integer, nullable: true}
+        default_max_attempts: {type: integer, nullable: true}
+        retry_base_delay: {type: string, example: 200ms, nullable: true}
+        retry_max_delay: {type: string, example: 5s, nullable: true}
+    QueueConfigUpdate:
+      type: object
+      properties:
+        max_concurrency: {type: integer, minimum: 1, maximum: 10000, nullable: true}
+        default_max_attempts: {type: integer, minimum: 1, maximum: 20, nullable: true}
+        retry_base_delay: {type: string, nullable: true}
+        retry_max_delay: {type: string, nullable: true}
+    Project:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        created_at: {type: string, format: date-time}
+    APIKey:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        name: {type: string}
+        prefix: {type: string}
+        revoked_at: {type: string, format: date-time, nullable: true}
+        expires_at: {type: string, format: date-time, nullable: true}
+        last_used_at: {type: string, format: date-time, nullable: true}
+        created_at: {type: string, format: date-time}
+    CreatedAPIKey:
+      allOf:
+        - {$ref: '#/components/schemas/APIKey'}
+        - type: object
+          required: [api_key]
+          properties:
+            api_key: {type: string, description: Plaintext key, returned only once}
+    CreateAPIKeyRequest:
+      type: object
+      properties:
+        name: {type: string, maxLength: 100}
+        expires_at: {type: string, format: date-time, nullable: true}
+    ListJobsResponse:
+      type: object
+      properties:
+        jobs: {type: array, items: {$ref: '#/components/schemas/Job'}}
+        limit: {type: integer}
+        offset: {type: integer}
+    ListAttemptsResponse:
+      type: object
+      properties:
+        attempts: {type: array, items: {$ref: '#/components/schemas/Attempt'}}
+    ListAPIKeysResponse:
+      type: object
+      properties:
+        api_keys: {type: array, items: {$ref: '#/components/schemas/APIKey'}}
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string, enum: [rate_limited, quota_exceeded], description: Machine-readable code on 429 responses}
+  responses:
+    JobOK:
+      description: Job
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    JobCreated:
+      description: Job created
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Job'}
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: Missing, invalid, revoked, or expired credentials
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: Not found (including jobs/queues owned by another project)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    IdempotencyConflict:
+      description: Idempotency key reused with a different request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: Operation not valid in the current state
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    ProjectExists:
+      description: Project name already exists
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RateLimited:
+      description: Rate limit exceeded (includes X-RateLimit-* and Retry-After headers)
+      headers:
+        Retry-After:
+          schema: {type: integer}
+          description: Seconds until the current window resets
+        X-RateLimit-Limit:
+          schema: {type: integer}
+        X-RateLimit-Remaining:
+          schema: {type: integer}
+        X-RateLimit-Reset:
+          schema: {type: integer, format: int64}
+          description: Unix timestamp when the window resets
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    QuotaExceeded:
+      description: Project quota exceeded (active jobs, queues, or API keys)
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}

@@ -41,26 +41,28 @@ and durable API.
 
 **Goal:** handle common failure and operational scenarios.
 
--   [ ] Exponential retry backoff
--   [ ] Delayed jobs
--   [ ] Dead-letter handling
--   [ ] Idempotency-key support
--   [ ] Job cancellation where safe
--   [ ] Job listing, filtering, and pagination
--   [ ] Queue configuration and limits
--   [ ] Retention and cleanup policies
+-   [x] Exponential retry backoff
+-   [x] Delayed jobs
+-   [x] Dead-letter handling
+-   [x] Idempotency-key support
+-   [x] Job cancellation where safe
+-   [x] Job listing, filtering, and pagination
+-   [x] Redis reconciliation and redispatch of stranded pending jobs
+-   [x] Configurable retry jitter
+-   [x] Queue configuration and limits
+-   [x] Retention and cleanup policies
 
 ## Phase 4 --- Developer experience
 
 **Goal:** make Relay usable by application developers.
 
--   [ ] Go SDK
--   [ ] API key creation, hashing, rotation, and revocation
--   [ ] Project and tenant boundaries
--   [ ] OpenAPI specification
--   [ ] Examples and quick-start applications
--   [ ] Rate limiting and quotas
--   [ ] SDK integration tests
+-   [x] Go SDK
+-   [x] API key creation, hashing, rotation, and revocation
+-   [x] Project and tenant boundaries
+-   [x] OpenAPI specification
+-   [x] Examples and quick-start applications
+-   [x] Rate limiting and quotas
+-   [x] SDK integration tests
 
 ## Phase 5 --- Scheduling and observability
 

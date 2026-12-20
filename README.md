@@ -5,12 +5,21 @@ designed to let applications submit asynchronous work, distribute
 execution across independent workers, recover from failures, and monitor
 job lifecycles.
 
-> Current status: **Phase 2 --- reliable dispatch and worker execution.**
+> Current status: **Phase 4 --- Go SDK, API authentication, and OpenAPI (in progress).**
 > The API persists jobs and outbox events transactionally in PostgreSQL.
 > A publisher loop sends outbox events to Redis Streams, and a separate
 > worker process consumes them, records attempts, and executes registered
-> task handlers. Retry backoff, scheduling, authentication, and the Go SDK
-> are later phases.
+> task handlers. Implemented Phase 3 controls include bounded exponential
+> retry backoff with configurable jitter, delayed jobs, dead-letter
+> (`dead`) state with attempt history inspection, idempotency-key
+> submission, job listing/filtering with pagination, safe job cancellation,
+> PostgreSQL-based reconciliation/redispatch of stranded pending jobs,
+> queue-level configuration and concurrency limits, and retention cleanup.
+> The Go SDK (`sdk/`), Bearer API-key authentication with project
+> isolation, key rotation/revocation, and the OpenAPI 3.1 specification
+> (`docs/openapi.yaml`) are implemented, including Redis-backed rate
+> limiting (429 + `Retry-After`) and PostgreSQL-enforced project quotas
+> for active jobs, queues, and API keys. Phase 4 is complete.
 
 ## Project goals
 
@@ -177,8 +186,74 @@ and moved to `completed`. Copy the returned `id`, then retrieve the job:
 curl -i http://localhost:8080/v1/jobs/JOB_UUID
 ```
 
+Inspect attempt failures or the dead-letter detail:
+
+``` bash
+curl -i http://localhost:8080/v1/jobs/JOB_UUID/attempts
+curl -i 'http://localhost:8080/v1/jobs?queue=emails&status=dead&limit=20&offset=0'
+```
+
+Submit a delayed job with a client idempotency key:
+
+``` bash
+curl -i -X POST http://localhost:8080/v1/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "queue": "emails",
+    "task_name": "noop",
+    "payload": {"email": "developer@example.com"},
+    "scheduled_at": "2026-12-20T12:00:00Z",
+    "idempotency_key": "welcome-email-123"
+  }'
+```
+
+Repeating the same request with the same idempotency key returns the
+existing job (`200 OK`) instead of creating a duplicate. Reusing the key
+with different job fields returns `409 Conflict`.
+
 See [API Reference](docs/API.md) for current endpoints and validation
-behaviour.
+behaviour, and [OpenAPI](docs/openapi.yaml) for the machine-readable
+contract.
+
+## Authentication and API keys
+
+All `/v1` endpoints require a project API key:
+`Authorization: Bearer rl_live_...`. Provisioning is guarded by a
+server-side bootstrap token (`RELAY_BOOTSTRAP_TOKEN`, minimum 16
+characters; admin routes return 404 while it is unset):
+
+``` bash
+# Create a project (bootstrap token only)
+curl -i -X POST http://localhost:8080/v1/admin/projects \
+  -H "Authorization: Bearer $RELAY_BOOTSTRAP_TOKEN" \
+  -d '{"name":"acme"}'
+
+# Create its first API key (returned once; only a hash is stored)
+curl -i -X POST http://localhost:8080/v1/admin/projects/PROJECT_ID/api-keys \
+  -H "Authorization: Bearer $RELAY_BOOTSTRAP_TOKEN" \
+  -d '{"name":"primary"}'
+```
+
+Projects can then manage their own keys (`POST/GET /v1/auth/api-keys`,
+`.../revoke`, `.../rotate`). Jobs and queues are project-scoped:
+another project's resources return `404`.
+
+## Go SDK
+
+``` bash
+go get github.com/theakinwande/relay/sdk
+```
+
+``` go
+client, err := relayclient.NewClient(relayclient.Config{
+    BaseURL: "http://localhost:8080",
+    APIKey:  os.Getenv("RELAY_API_KEY"),
+})
+job, _, err := client.SubmitJob(ctx, relayclient.SubmitJobRequest{
+    Queue: "emails", TaskName: "send_welcome",
+    Payload: json.RawMessage(`{"email":"dev@example.com"}`),
+})
+```
 
 ## Common commands
 
@@ -216,10 +291,18 @@ make tidy           # Tidy Go dependencies
 -   [x] Durable attempt records and acknowledgement after outcome persistence
 -   [x] Pending-message recovery, worker heartbeats, and graceful shutdown
 -   [x] Integration tests for PostgreSQL repository, outbox publisher, Redis queue, and multiple workers (require `RELAY_TEST_DATABASE_URL` and `RELAY_TEST_REDIS_ADDR`)
--   [ ] Authentication and API keys
--   [ ] Job listing and pagination
--   [ ] Request idempotency implementation
--   [ ] Exponential retry backoff and dead-letter policies
+-   [x] Exponential retry backoff and delayed jobs
+-   [x] Dead-letter (`dead`) state with durable failure history
+-   [x] Idempotency-key support for job submission
+-   [x] Job listing, filtering, and pagination
+-   [x] Job attempt inspection endpoint
+-   [x] Job cancellation
+-   [x] Queue configuration and concurrency limits
+-   [x] Retention and cleanup policies
+-   [x] Redis reconciliation and redispatch of stranded pending jobs
+-   [x] Configurable retry jitter
+-   [x] Authentication and API keys (Bearer, hashed storage, rotation/revocation)
+-   [x] Go SDK and OpenAPI specification
 -   [ ] Scheduling and recurring jobs
 -   [ ] Go SDK
 -   [ ] Dashboard and metrics

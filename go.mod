@@ -1,4 +1,4 @@
-module relay
+module github.com/theakinwande/relay
 
 go 1.26.0
 

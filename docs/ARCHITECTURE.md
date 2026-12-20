@@ -60,7 +60,8 @@ interface.
 ### API process
 
 -   Accepts and validates client requests.
--   Authenticates clients (planned).
+-   Authenticates clients with project API keys (Bearer, hashed at rest)
+    and enforces project ownership in the repository layer.
 -   Creates and reads durable job records.
 -   Writes an outbox event in the same database transaction as a new job.
 -   Exposes health and readiness endpoints.
@@ -77,6 +78,18 @@ interface.
     events with `FOR UPDATE SKIP LOCKED` and publishes them to the
     `relay:jobs` stream. Publishing may repeat after a crash; consumers
     tolerate duplicate delivery.
+-   Promotes due `scheduled` jobs (delayed submissions and retries) back
+    to `pending` and inserts their dispatch outbox events in the same
+    transaction that publishes outbox events.
+-   Reconciles stranded `pending` jobs: when a job's last recorded dispatch
+    is older than the reconciliation threshold and no unpublished dispatch
+    event exists, it inserts a fresh dispatch event. `FOR UPDATE SKIP
+    LOCKED` selection plus a partial unique index (one unpublished dispatch
+    event per job) make concurrent reconcilers safe.
+-   Runs bounded cleanup of terminal jobs past their retention period.
+-   Periodically reconciles PostgreSQL state by recovering stale
+    `processing` jobs whose execution lease has expired, even when the
+    corresponding Redis pending message was lost.
 
 ### Scheduler process
 
@@ -166,20 +179,36 @@ Current job transitions:
 
 ``` text
 pending -----> processing -----> completed
-   ^              |
-   |              +-----------> pending (retry while attempts remain)
-   |              |
-   |              +-----------> dead (attempt limit reached)
-   |
-   +--------------------------- (retry dispatch through outbox)
+   |  \            |  \
+   |   \           |   +-------> scheduled (transient failure, backoff)
+   |    \          |                |
+   |     +-------->+-----------> dead (attempt limit or permanent failure)
+   |    canceled   |                ^
+   |               |     lease expiry/recovery (attempt limit)
+   v               v
+canceled <--- any non-terminal state via POST /jobs/{id}/cancel
 
-scheduled --------------------> pending (planned delayed jobs)
+   ^            (processing: attempt marked canceled, handler context
+   |             cancelled cooperatively; outcome cannot overwrite)
+   +<----------- due retry/delayed promotion via outbox
+
+scheduled ---(scheduled_at <= NOW())---> pending (outbox dispatch)
+pending ---(dispatch older than reconcile threshold)---> pending
+            (redispatched through a new outbox event)
 ```
 
-Job attempts separately transition `processing` -> `completed` or
-`failed`. The `scheduled` job status and delayed delivery are planned for
-Phase 3. Job-level `failed` is reserved in the schema but is not
-currently emitted; exhausted jobs become `dead`. Clients must not be
+Job attempts separately transition `processing` -> `completed`,
+`failed`, or `canceled`. Terminal jobs (`completed`, `failed`, `dead`,
+`canceled`) record `finished_at`; cancellation also records `canceled_at`. Failed attempts retain `error_message` and timestamps. Jobs
+with remaining attempts and transient failures become `scheduled` with
+an exponential backoff delay; due jobs are promoted back to `pending`
+by the outbox publisher. Permanent failures (missing handler, handler
+panic, or an error wrapped with `worker.Permanent`) move directly to
+`dead` without further retries. When `max_attempts` is reached, the job
+becomes `dead` (the dead-letter state). Stale `processing` jobs whose
+execution lease expired are failed as `execution lease expired` and
+either retried with backoff or moved to `dead`. The schema still
+reserves job-level `failed`, but it is not emitted; clients must not be
 allowed to arbitrarily set internal execution states.
 
 ## 7. Reliability model
@@ -198,15 +227,31 @@ Implemented protections:
 -   Abandoned pending messages are reclaimable via consumer-group
     pending-entry recovery.
 -   Attempt failures are recorded durably; bounded retries are dispatched
-    through the outbox and exhausted jobs become `dead`.
+    through the outbox with capped exponential backoff and exhausted jobs
+    become `dead`.
+-   Stale processing jobs are recovered from PostgreSQL using the
+    execution lease, not solely from Redis pending entries, so a lost
+    queue message cannot leave a job indefinitely in `processing`.
+-   Delayed submissions and retries use the `scheduled` state and are
+    promoted through the same transactional outbox path.
+-   Job submission supports idempotency keys: identical replays return the
+    existing job, while conflicting requests with the same key return a
+    conflict. Concurrent submissions with the same key are deduplicated
+    by a unique database index.
+-   Dead jobs remain inspectable through job retrieval and attempt
+    history endpoints, including failure messages.
 
 Remaining requirements:
 
--   Handlers should be idempotent where possible.
--   Relay should support idempotency keys for job submission.
--   Retry backoff and dead-letter policies should be explicit and
-    observable.
--   Scheduled and delayed jobs should flow through the same dispatch path.
+-   Handlers must still be idempotent for side effects because delivery
+    and execution are at-least-once, and a handler may run again after a
+    lease expiry or duplicate delivery. This is inherent to at-least-once
+    semantics and cannot be removed by the framework.
+-   Redis reconciliation redispatches stranded pending jobs, but a job can
+    still be delivered more than once (the healthy at-least-once case) and
+    queue messages for canceled jobs remain harmless no-ops.
+-   Queue-level rate limiting (as opposed to concurrency limits) and
+    per-queue handler timeouts are not implemented yet.
 
 ### Transactional outbox
 
@@ -230,11 +275,49 @@ the authoritative job record from PostgreSQL before executing it.
 Workers claim a job by atomically creating an attempt and moving it to
 `processing`. A processing job whose attempt lease has expired can be
 claimed again, and the expired attempt is recorded as failed. Handler
-failures are recorded as failed attempts: jobs return to `pending` with
-a new outbox dispatch event until `max_attempts` is reached, after which
-they move to `dead`. Pending queue messages idle longer than the
-visibility timeout are reclaimed with `XAUTOCLAIM`. Worker heartbeats
-are stored as expiring Redis keys keyed by worker ID.
+failures are recorded as failed attempts: with remaining attempts and a
+transient error, the job is moved to `scheduled` with capped exponential
+backoff (`WORKER_RETRY_BASE_DELAY`/`WORKER_RETRY_MAX_DELAY`, with
+configurable `WORKER_RETRY_JITTER` clamped to those bounds, and optional
+per-queue retry overrides) and later
+promoted to `pending` with a new outbox dispatch event. Permanent
+failures, missing handlers, and exhausted attempt limits move the job to
+`dead`. Pending queue messages idle longer than the visibility timeout
+are reclaimed with `XAUTOCLAIM`, following pagination cursors. Worker
+heartbeats are stored as expiring Redis keys keyed by worker ID.
+
+### Projects, API keys, and the Go SDK
+
+Each API key belongs to one project; queues and jobs carry `project_id`
+and every API-facing repository query is project-scoped (other projects'
+resources appear as `404`). Keys are high-entropy `rl_live_...` secrets;
+only SHA-256 hashes are stored, plaintext is returned once at creation or
+rotation, and rotation (issue replacement + revoke old) is one transaction.
+Admin provisioning (`/v1/admin/*`) is guarded by a server-side bootstrap
+token compared in constant time and is unavailable (404) when unset.
+Workers execute jobs without project scoping — project isolation is an
+API/repository boundary, not an execution-path restriction. The Go SDK
+lives in `sdk/` (package `relayclient`) with its own API types; the REST
+contract is specified in `docs/openapi.yaml` (OpenAPI 3.1) and checked by
+a contract test.
+
+Rate limiting uses atomic fixed-window counters in Redis (Lua `INCR` +
+expiry), bucketed per IP pre-auth and per project post-auth, shared
+safely across API instances; Redis outages fail open with a warning log.
+Quotas are enforced in PostgreSQL under a per-project row lock inside the
+creation transaction (active jobs, queues, API keys), so concurrent
+requests cannot exceed them; per-project columns override global env
+defaults.
+
+### Queue configuration and retention
+
+Queues may define `max_concurrency` (enforced cross-worker in the claim
+transaction by counting lease-valid processing jobs under a queue-row lock),
+`default_max_attempts` (used only when a job omits `max_attempts`), and
+retry-delay overrides. Unset queue settings fall back to worker-global
+configuration. Terminal jobs are deleted by a bounded background cleanup
+only after their per-status retention period, never while pending,
+scheduled, or processing.
 
 ### Redis is not the source of truth
 
@@ -248,8 +331,8 @@ reconcile transport state with durable database state.
 -   Worker instances can scale independently from API instances.
 -   Each worker uses a bounded goroutine pool sized by
     `WORKER_CONCURRENCY`.
--   Queue-level concurrency limits should be enforced centrally or
-    through carefully designed distributed coordination.
+-   Queue-level concurrency limits are enforced in PostgreSQL claim
+    transactions (see above); queue-level rate limiting is a future concern.
 -   Database connection pools must be sized against the total number of
     deployed processes.
 
@@ -268,14 +351,16 @@ Current controls:
 
 Planned security controls:
 
--   Project-scoped API keys.
--   Store only hashed API key material.
--   Revoke and rotate keys.
+-   Per-key scopes beyond project membership (all keys in a project are
+    equally privileged today).
 -   Apply per-project rate limits and quotas.
 -   Use TLS and managed secrets in hosted environments.
 
-The current development API does not yet provide authentication and must
-not be treated as safe for public exposure.
+Current controls include Bearer API-key authentication (SHA-256 hashed
+keys, revocation, rotation), project-scoped authorization enforced in
+PostgreSQL queries, and bootstrap-token-only admin provisioning. The API
+still has no TLS termination and must sit behind TLS in
+hosted environments.
 
 ## 10. Observability
 

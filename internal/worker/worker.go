@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"relay/internal/jobs"
-	"relay/internal/queue"
+	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/queue"
 )
 
 const (
@@ -23,7 +23,10 @@ const (
 type jobStore interface {
 	BeginAttempt(ctx context.Context, jobID string, lease time.Duration) (jobs.Claim, error)
 	CompleteAttempt(ctx context.Context, jobID string, attemptNumber int) error
-	FailAttempt(ctx context.Context, jobID string, attemptNumber int, errorMessage string) error
+	FailAttempt(ctx context.Context, jobID string, attemptNumber int, errorMessage string, permanent bool, retry jobs.RetryPolicy) error
+	RecoverStaleJobs(ctx context.Context, lease time.Duration, retry jobs.RetryPolicy, limit int) (int, error)
+	IsCanceled(ctx context.Context, jobID string) (bool, error)
+	CleanupExpiredJobs(ctx context.Context, policy jobs.RetentionPolicy, limit int) (int, error)
 }
 
 type messageSource interface {
@@ -36,23 +39,35 @@ type messageSource interface {
 }
 
 type Config struct {
-	ID                string
-	Concurrency       int
-	HandlerTimeout    time.Duration
-	VisibilityTimeout time.Duration
-	HeartbeatInterval time.Duration
-	ShutdownTimeout   time.Duration
+	ID                 string
+	Concurrency        int
+	HandlerTimeout     time.Duration
+	VisibilityTimeout  time.Duration
+	HeartbeatInterval  time.Duration
+	RecoveryInterval   time.Duration
+	RetryBaseDelay     time.Duration
+	RetryMaxDelay      time.Duration
+	RetryJitter        float64
+	CancelPollInterval time.Duration
+	Retention          jobs.RetentionPolicy
+	CleanupInterval    time.Duration
+	CleanupBatchSize   int
+	ShutdownTimeout    time.Duration
 }
 
 type Worker struct {
-	store         jobStore
-	source        messageSource
-	registry      *Registry
-	logger        *slog.Logger
-	cfg           Config
-	startedAt     time.Time
-	readBlock     time.Duration
-	recoveryEvery time.Duration
+	store            jobStore
+	source           messageSource
+	registry         *Registry
+	logger           *slog.Logger
+	cfg              Config
+	retryPolicy      jobs.RetryPolicy
+	startedAt        time.Time
+	readBlock        time.Duration
+	readErrorBackoff time.Duration
+	recoveryEvery    time.Duration
+	cancelPollEvery  time.Duration
+	cleanupEvery     time.Duration
 }
 
 func New(store jobStore, source messageSource, registry *Registry, logger *slog.Logger, cfg Config) (*Worker, error) {
@@ -71,18 +86,43 @@ func New(store jobStore, source messageSource, registry *Registry, logger *slog.
 	if cfg.HeartbeatInterval <= 0 {
 		return nil, errors.New("heartbeat interval must be positive")
 	}
+	if cfg.RetryBaseDelay <= 0 {
+		return nil, errors.New("retry base delay must be positive")
+	}
+	if cfg.RetryMaxDelay < cfg.RetryBaseDelay {
+		return nil, errors.New("retry max delay must be greater than or equal to retry base delay")
+	}
+	if cfg.RetryJitter < 0 || cfg.RetryJitter > 1 {
+		return nil, errors.New("retry jitter must be between 0 and 1")
+	}
 	if cfg.ShutdownTimeout <= 0 {
 		return nil, errors.New("shutdown timeout must be positive")
 	}
+	recoveryEvery := cfg.RecoveryInterval
+	if recoveryEvery <= 0 {
+		recoveryEvery = defaultRecoveryInterval
+	}
+	cancelPollEvery := cfg.CancelPollInterval
+	if cancelPollEvery <= 0 {
+		cancelPollEvery = 250 * time.Millisecond
+	}
+	cleanupEvery := cfg.CleanupInterval
+	if cleanupEvery <= 0 {
+		cleanupEvery = time.Hour
+	}
 	return &Worker{
-		store:         store,
-		source:        source,
-		registry:      registry,
-		logger:        logger,
-		cfg:           cfg,
-		startedAt:     time.Now().UTC(),
-		readBlock:     defaultReadBlock,
-		recoveryEvery: defaultRecoveryInterval,
+		store:            store,
+		source:           source,
+		registry:         registry,
+		logger:           logger,
+		cfg:              cfg,
+		retryPolicy:      jobs.RetryPolicy{BaseDelay: cfg.RetryBaseDelay, MaxDelay: cfg.RetryMaxDelay, Jitter: cfg.RetryJitter},
+		startedAt:        time.Now().UTC(),
+		readBlock:        defaultReadBlock,
+		readErrorBackoff: time.Second,
+		recoveryEvery:    recoveryEvery,
+		cancelPollEvery:  cancelPollEvery,
+		cleanupEvery:     cleanupEvery,
 	}, nil
 }
 
@@ -117,6 +157,12 @@ func (w *Worker) Run(ctx context.Context) error {
 	recoveryTicker := time.NewTicker(w.recoveryEvery)
 	defer recoveryTicker.Stop()
 
+	var cleanupTicker *time.Ticker
+	if w.cfg.Retention.Enabled() {
+		cleanupTicker = time.NewTicker(w.cleanupEvery)
+		defer cleanupTicker.Stop()
+	}
+
 	w.logger.Info("worker started",
 		"worker_id", w.cfg.ID,
 		"concurrency", w.cfg.Concurrency,
@@ -131,6 +177,9 @@ readLoop:
 			break readLoop
 		case <-recoveryTicker.C:
 			w.recoverStale(ctx, msgCh)
+			w.recoverStaleJobs(ctx)
+		case <-cleanupChan(cleanupTicker):
+			w.cleanupExpired(ctx)
 		default:
 		}
 
@@ -140,7 +189,7 @@ readLoop:
 				break readLoop
 			}
 			w.logger.Error("failed to read queue messages", "worker_id", w.cfg.ID, "error", err)
-			if !sleepContext(ctx, time.Second) {
+			if !sleepContext(ctx, w.readErrorBackoff) {
 				break readLoop
 			}
 			continue
@@ -198,6 +247,13 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 	claim, err := w.store.BeginAttempt(claimCtx, msg.JobID, w.cfg.VisibilityTimeout)
 	cancelClaim()
 	if err != nil {
+		if errors.Is(err, jobs.ErrQueueFull) {
+			// Leave the message pending: pending-entry recovery will
+			// redeliver it after the visibility timeout once a slot frees.
+			w.logger.Info("queue concurrency limit reached; leaving message pending",
+				"worker_id", w.cfg.ID, "job_id", msg.JobID, "message_id", msg.ID)
+			return
+		}
 		if errors.Is(err, jobs.ErrNotRunnable) || errors.Is(err, jobs.ErrNotFound) {
 			w.ack(msg.ID)
 			return
@@ -213,15 +269,20 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 
 	handler, ok := w.registry.Get(claim.Job.TaskName)
 	var handlerErr error
+	permanent := false
 	if !ok {
 		handlerErr = fmt.Errorf("no handler registered for task %q", claim.Job.TaskName)
+		permanent = true
 	} else {
 		handlerCtx, cancelHandler := context.WithTimeout(baseCtx, w.cfg.HandlerTimeout)
+		stopPolling := w.startCancellationPoller(handlerCtx, cancelHandler, claim.Job.ID)
 		handlerErr = executeHandler(handlerCtx, handler, claim.Job)
+		stopPolling()
 		cancelHandler()
+		permanent = IsPermanent(handlerErr)
 	}
 
-	if err := w.recordOutcome(claim, handlerErr); err != nil {
+	if err := w.recordOutcome(claim, handlerErr, permanent); err != nil {
 		w.logger.Error("failed to record job outcome; leaving message pending",
 			"worker_id", w.cfg.ID,
 			"job_id", claim.Job.ID,
@@ -234,12 +295,12 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 	w.ack(msg.ID)
 }
 
-func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error) error {
+func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error, permanent bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
 	defer cancel()
 
 	if handlerErr != nil {
-		if err := w.store.FailAttempt(ctx, claim.Job.ID, claim.AttemptNumber, truncateError(handlerErr)); err != nil {
+		if err := w.store.FailAttempt(ctx, claim.Job.ID, claim.AttemptNumber, truncateError(handlerErr), permanent, w.retryPolicy); err != nil {
 			if errors.Is(err, jobs.ErrAttemptNotActive) {
 				w.logger.Warn("ignoring outcome for superseded attempt",
 					"worker_id", w.cfg.ID,
@@ -257,6 +318,7 @@ func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error) error {
 			"task_name", claim.Job.TaskName,
 			"attempt", claim.AttemptNumber,
 			"max_attempts", claim.Job.MaxAttempts,
+			"permanent", permanent,
 			"error", handlerErr,
 		)
 		return nil
@@ -315,6 +377,19 @@ func (w *Worker) recoverStale(ctx context.Context, msgCh chan<- queue.Message) {
 	}
 }
 
+func (w *Worker) recoverStaleJobs(ctx context.Context) {
+	recovered, err := w.store.RecoverStaleJobs(ctx, w.cfg.VisibilityTimeout, w.retryPolicy, 100)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Error("failed to recover stale jobs", "worker_id", w.cfg.ID, "error", err)
+		}
+		return
+	}
+	if recovered > 0 {
+		w.logger.Info("recovered stale jobs", "worker_id", w.cfg.ID, "count", recovered)
+	}
+}
+
 func (w *Worker) heartbeatLoop(ctx context.Context) {
 	interval := w.cfg.HeartbeatInterval
 	ttl := interval * 3
@@ -356,7 +431,7 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 func executeHandler(ctx context.Context, handler Handler, job jobs.Job) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("handler panic: %v", recovered)
+			err = Permanent(fmt.Errorf("handler panic: %v", recovered))
 		}
 	}()
 	return handler(ctx, job)
@@ -380,4 +455,60 @@ func sleepContext(ctx context.Context, duration time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+func cleanupChan(t *time.Ticker) <-chan time.Time {
+	if t == nil {
+		return nil
+	}
+	return t.C
+}
+
+func (w *Worker) cleanupExpired(ctx context.Context) {
+	limit := w.cfg.CleanupBatchSize
+	if limit <= 0 {
+		limit = 100
+	}
+	deleted, err := w.store.CleanupExpiredJobs(ctx, w.cfg.Retention, limit)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Error("failed to clean up expired jobs", "worker_id", w.cfg.ID, "error", err)
+		}
+		return
+	}
+	if deleted > 0 {
+		w.logger.Info("cleaned up expired jobs", "worker_id", w.cfg.ID, "count", deleted)
+	}
+}
+
+// startCancellationPoller polls durable cancellation state and cancels the
+// handler context when the job is canceled. It returns a stop function that
+// must be called when the handler returns.
+func (w *Worker) startCancellationPoller(handlerCtx context.Context, cancelHandler context.CancelFunc, jobID string) func() {
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(w.cancelPollEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-handlerCtx.Done():
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), persistTimeout)
+				canceled, err := w.store.IsCanceled(ctx, jobID)
+				cancel()
+				if err != nil {
+					continue
+				}
+				if canceled {
+					cancelHandler()
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }

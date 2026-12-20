@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,12 +20,19 @@ type jobPublisher interface {
 	PublishJob(ctx context.Context, jobID string) error
 }
 
+const defaultReconcileStaleAfter = 5 * time.Minute
+
 type Publisher struct {
-	pool      *pgxpool.Pool
-	queue     jobPublisher
-	logger    *slog.Logger
-	batchSize int
-	pollEvery time.Duration
+	pool                *pgxpool.Pool
+	queue               jobPublisher
+	logger              *slog.Logger
+	batchSize           int
+	pollEvery           time.Duration
+	reconcileStaleAfter time.Duration
+	reconcileBatchSize  int
+	reconcileEnabled    bool
+	reconcileInterval   time.Duration
+	lastReconcile       time.Time
 }
 
 func NewPublisher(pool *pgxpool.Pool, q jobPublisher, logger *slog.Logger, pollEvery time.Duration) *Publisher {
@@ -32,12 +40,32 @@ func NewPublisher(pool *pgxpool.Pool, q jobPublisher, logger *slog.Logger, pollE
 		pollEvery = defaultPollEvery
 	}
 	return &Publisher{
-		pool:      pool,
-		queue:     q,
-		logger:    logger,
-		batchSize: defaultBatchSize,
-		pollEvery: pollEvery,
+		pool:                pool,
+		queue:               q,
+		logger:              logger,
+		batchSize:           defaultBatchSize,
+		pollEvery:           pollEvery,
+		reconcileStaleAfter: defaultReconcileStaleAfter,
+		reconcileBatchSize:  defaultBatchSize,
+		reconcileEnabled:    true,
+		reconcileInterval:   30 * time.Second,
 	}
+}
+
+// SetReconciliation configures pending-job redispatch. A pending job whose
+// last dispatch is older than staleAfter (or never recorded) and which has
+// no unpublished dispatch event is redispatched through a new outbox event.
+func (p *Publisher) SetReconciliation(interval, staleAfter time.Duration, batchSize int, enabled bool) {
+	if interval > 0 {
+		p.reconcileInterval = interval
+	}
+	if staleAfter > 0 {
+		p.reconcileStaleAfter = staleAfter
+	}
+	if batchSize > 0 {
+		p.reconcileBatchSize = batchSize
+	}
+	p.reconcileEnabled = enabled
 }
 
 func (p *Publisher) Run(ctx context.Context) error {
@@ -71,6 +99,16 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	if err := p.promoteDueJobs(ctx, tx); err != nil {
+		return 0, err
+	}
+	if p.reconcileEnabled && (p.lastReconcile.IsZero() || time.Since(p.lastReconcile) >= p.reconcileInterval) {
+		p.lastReconcile = time.Now()
+		if err := p.reconcilePendingJobs(ctx, tx); err != nil {
+			return 0, err
+		}
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT id, payload
@@ -108,6 +146,8 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 	}
 
 	ids := make([]int64, 0, len(events))
+	jobIDs := make([]string, 0, len(events))
+	seenJobs := make(map[string]bool)
 	for _, e := range events {
 		var payload JobDispatchEvent
 		if err := json.Unmarshal(e.payload, &payload); err != nil {
@@ -120,6 +160,10 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 			return 0, err
 		}
 		ids = append(ids, e.id)
+		if !seenJobs[payload.JobID] {
+			seenJobs[payload.JobID] = true
+			jobIDs = append(jobIDs, payload.JobID)
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -129,9 +173,118 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 	`, ids); err != nil {
 		return 0, fmt.Errorf("mark outbox events published: %w", err)
 	}
+	if len(jobIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs SET dispatched_at = NOW() WHERE id = ANY($1) AND status = 'pending'
+		`, jobIDs); err != nil {
+			return 0, fmt.Errorf("record job dispatch: %w", err)
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return 0, fmt.Errorf("commit outbox transaction: %w", err)
 	}
 	return len(events), nil
+}
+
+// promoteDueJobs moves due scheduled jobs (retries and delayed submissions)
+// back to pending and creates their dispatch outbox events in the same
+// transaction that publishes the batch.
+func (p *Publisher) promoteDueJobs(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx, `
+		WITH due AS (
+			SELECT id
+			FROM jobs
+			WHERE status = 'scheduled'
+			  AND scheduled_at IS NOT NULL
+			  AND scheduled_at <= NOW()
+			ORDER BY scheduled_at, id
+			LIMIT $1
+			FOR UPDATE SKIP LOCKED
+		)
+		UPDATE jobs j
+		SET status = 'pending', scheduled_at = NULL, dispatched_at = NULL, updated_at = NOW()
+		FROM due
+		WHERE j.id = due.id
+		RETURNING j.id
+	`, p.batchSize)
+	if err != nil {
+		return fmt.Errorf("promote due scheduled jobs: %w", err)
+	}
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan promoted job: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate promoted jobs: %w", err)
+	}
+	rows.Close()
+
+	for _, id := range ids {
+		if err := InsertDispatchEvent(ctx, tx, id); err != nil {
+			return fmt.Errorf("dispatch promoted job %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+// reconcilePendingJobs redispatches pending jobs whose queue message may have
+// been lost after successful publication. PostgreSQL is authoritative: a job
+// is eligible only while pending, stale, and without an unpublished dispatch
+// event. Row locks plus the one-unpublished-event index make concurrent
+// reconcilers safe; duplicate delivery remains tolerated by workers.
+func (p *Publisher) reconcilePendingJobs(ctx context.Context, tx pgx.Tx) error {
+	rows, err := tx.Query(ctx, `
+		SELECT j.id
+		FROM jobs j
+		WHERE j.status = 'pending'
+		  AND (j.dispatched_at IS NULL
+		       OR j.dispatched_at <= NOW() - ($1::bigint * INTERVAL '1 millisecond'))
+		  AND NOT EXISTS (
+			SELECT 1 FROM outbox_events o
+			WHERE o.job_id = j.id AND o.event_type = 'job.dispatch' AND o.published_at IS NULL
+		  )
+		ORDER BY COALESCE(j.dispatched_at, j.updated_at), j.id
+		LIMIT $2
+		FOR UPDATE OF j SKIP LOCKED
+	`, p.reconcileStaleAfter.Milliseconds(), p.reconcileBatchSize)
+	if err != nil {
+		return fmt.Errorf("select stranded pending jobs: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan stranded job: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate stranded jobs: %w", err)
+	}
+	rows.Close()
+
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs SET dispatched_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'pending'
+		`, id); err != nil {
+			return fmt.Errorf("mark stranded job %s for redispatch: %w", id, err)
+		}
+		if err := InsertDispatchEvent(ctx, tx, id); err != nil {
+			return fmt.Errorf("redispatch stranded job %s: %w", id, err)
+		}
+	}
+	if len(ids) > 0 {
+		p.logger.Info("redispatched stranded pending jobs", "count", len(ids))
+	}
+	return nil
 }

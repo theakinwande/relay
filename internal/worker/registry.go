@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/jobs"
 )
 
 type Handler func(ctx context.Context, job jobs.Job) error

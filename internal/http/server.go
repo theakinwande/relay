@@ -4,31 +4,93 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/auth"
+	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/queue"
 )
 
 const (
 	maxJobBodyBytes  = 1 << 20 // 1 MiB
 	readinessTimeout = 2 * time.Second
 	requestIDHeader  = "X-Request-ID"
+	defaultListLimit = 50
+	maxListLimit     = 100
 )
 
 type requestIDKey struct{}
 
 type jobStore interface {
-	Create(ctx context.Context, input jobs.CreateInput) (jobs.Job, error)
-	GetByID(ctx context.Context, id string) (jobs.Job, error)
+	Create(ctx context.Context, input jobs.CreateInput) (jobs.Job, bool, error)
+	GetByIDForProject(ctx context.Context, projectID, id string) (jobs.Job, error)
+	ListJobs(ctx context.Context, filter jobs.ListFilter) ([]jobs.Job, error)
+	ListAttemptsForProject(ctx context.Context, projectID, jobID string) ([]jobs.Attempt, error)
+	CancelForProject(ctx context.Context, projectID, id string) (jobs.Job, error)
+	GetQueueConfigForProject(ctx context.Context, projectID, name string) (jobs.QueueConfig, error)
+	UpdateQueueConfigForProject(ctx context.Context, projectID, name string, update jobs.QueueConfigUpdate) (jobs.QueueConfig, error)
+}
+
+type authenticator interface {
+	Verify(ctx context.Context, plaintext string) (auth.Principal, error)
+}
+
+type keyManager interface {
+	CreateProject(ctx context.Context, name string) (auth.Project, error)
+	CreateAPIKey(ctx context.Context, projectID, name string, expiresAt *time.Time) (auth.CreatedKey, error)
+	ListAPIKeys(ctx context.Context, projectID string) ([]auth.APIKey, error)
+	RevokeAPIKey(ctx context.Context, projectID, keyID string) error
+	RotateAPIKey(ctx context.Context, projectID, keyID string, expiresAt *time.Time) (auth.CreatedKey, error)
+}
+
+type principalKey struct{}
+
+// Option configures optional Server behavior.
+type Option func(*Server)
+
+// WithAuth enables Bearer API-key authentication for /v1 routes. The
+// bootstrap token (may be empty) guards admin provisioning routes.
+func WithAuth(a authenticator, bootstrapToken string) Option {
+	return func(s *Server) {
+		s.authenticator = a
+		s.bootstrapToken = bootstrapToken
+		if km, ok := a.(keyManager); ok {
+			s.keys = km
+		}
+	}
+}
+
+// WithKeyManager sets the API-key management backend (defaults to the
+// authenticator when it also implements key management).
+func WithKeyManager(km keyManager) Option {
+	return func(s *Server) { s.keys = km }
+}
+
+type rateLimiter interface {
+	AllowRateLimit(ctx context.Context, bucket string, limit int, window time.Duration) (queue.RateLimitResult, error)
+}
+
+// WithRateLimiter enables fixed-window rate limiting. requests <= 0 or a
+// nil limiter disables it. Bucketing is per client IP (pre-auth) and per
+// project (post-auth); see the rate-limit middleware below.
+func WithRateLimiter(l rateLimiter, requests int, window time.Duration) Option {
+	return func(s *Server) {
+		s.limiter = l
+		s.rateLimitRequests = requests
+		s.rateLimitWindow = window
+	}
 }
 
 type readinessChecker interface {
@@ -36,18 +98,27 @@ type readinessChecker interface {
 }
 
 type Server struct {
-	logger    *slog.Logger
-	readiness readinessChecker
-	jobs      jobStore
-	router    chi.Router
+	logger            *slog.Logger
+	readiness         readinessChecker
+	jobs              jobStore
+	router            chi.Router
+	authenticator     authenticator
+	keys              keyManager
+	bootstrapToken    string
+	limiter           rateLimiter
+	rateLimitRequests int
+	rateLimitWindow   time.Duration
 }
 
-func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore) *Server {
+func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore, opts ...Option) *Server {
 	s := &Server{
 		logger:    logger,
 		readiness: readiness,
 		jobs:      store,
 		router:    chi.NewRouter(),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 
 	s.router.Use(requestIDMiddleware)
@@ -64,8 +135,27 @@ func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore) 
 	s.router.Get("/healthz", s.handleHealthz)
 	s.router.Get("/readyz", s.handleReadyz)
 	s.router.Route("/v1", func(r chi.Router) {
-		r.Post("/jobs", s.handleCreateJob)
-		r.Get("/jobs/{id}", s.handleGetJob)
+		r.Use(s.ipRateLimitMiddleware)
+		r.Group(func(r chi.Router) {
+			r.Use(s.authMiddleware)
+			r.Use(s.projectRateLimitMiddleware)
+			r.Post("/jobs", s.handleCreateJob)
+			r.Get("/jobs", s.handleListJobs)
+			r.Get("/jobs/{id}", s.handleGetJob)
+			r.Post("/jobs/{id}/cancel", s.handleCancelJob)
+			r.Get("/jobs/{id}/attempts", s.handleListAttempts)
+			r.Get("/queues/{name}", s.handleGetQueue)
+			r.Put("/queues/{name}", s.handleUpdateQueue)
+			r.Post("/auth/api-keys", s.handleCreateAPIKey)
+			r.Get("/auth/api-keys", s.handleListAPIKeys)
+			r.Post("/auth/api-keys/{id}/revoke", s.handleRevokeAPIKey)
+			r.Post("/auth/api-keys/{id}/rotate", s.handleRotateAPIKey)
+		})
+		r.Group(func(r chi.Router) {
+			r.Use(s.bootstrapMiddleware)
+			r.Post("/admin/projects", s.handleCreateProject)
+			r.Post("/admin/projects/{id}/api-keys", s.handleAdminCreateAPIKey)
+		})
 	})
 
 	return s
@@ -145,9 +235,19 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, msg)
 		return
 	}
+	principal, _ := principalFromContext(r.Context())
+	input.ProjectID = principal.ProjectID
 
-	job, err := s.jobs.Create(r.Context(), input)
+	job, created, err := s.jobs.Create(r.Context(), input)
 	if err != nil {
+		if errors.Is(err, jobs.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
+			return
+		}
+		if errors.Is(err, jobs.ErrIdempotencyConflict) {
+			writeJSONError(w, http.StatusConflict, "idempotency key was already used with a different request")
+			return
+		}
 		s.logger.Error("failed to create job",
 			"request_id", requestIDFromContext(r.Context()),
 			"queue", input.Queue,
@@ -158,7 +258,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, job)
+	status := http.StatusCreated
+	if !created {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, job)
 }
 
 func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +272,8 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := s.jobs.GetByID(r.Context(), id)
+	principal, _ := principalFromContext(r.Context())
+	job, err := s.jobs.GetByIDForProject(r.Context(), principal.ProjectID, id)
 	if err != nil {
 		if errors.Is(err, jobs.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "job not found")
@@ -184,6 +289,258 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+
+	queue := ""
+	if raw := query.Get("queue"); raw != "" {
+		normalized, err := jobs.NormalizeQueueName(raw)
+		if err != nil {
+			msg := strings.TrimPrefix(err.Error(), jobs.ErrInvalidInput.Error()+": ")
+			writeJSONError(w, http.StatusBadRequest, msg)
+			return
+		}
+		queue = normalized
+	}
+
+	status := jobs.Status(strings.TrimSpace(query.Get("status")))
+	if status != "" && !status.Valid() {
+		writeJSONError(w, http.StatusBadRequest, "invalid status")
+		return
+	}
+
+	limit := defaultListLimit
+	if raw := query.Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > maxListLimit {
+			writeJSONError(w, http.StatusBadRequest, "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = parsed
+	}
+
+	offset := 0
+	if raw := query.Get("offset"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeJSONError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return
+		}
+		offset = parsed
+	}
+
+	principal, _ := principalFromContext(r.Context())
+	listed, err := s.jobs.ListJobs(r.Context(), jobs.ListFilter{
+		ProjectID: principal.ProjectID,
+		Queue:     queue,
+		Status:    status,
+		Limit:     limit,
+		Offset:    offset,
+	})
+	if err != nil {
+		s.logger.Error("failed to list jobs",
+			"request_id", requestIDFromContext(r.Context()),
+			"queue", queue,
+			"status", status,
+			"error", err,
+		)
+		writeJSONError(w, http.StatusInternalServerError, "failed to list jobs")
+		return
+	}
+	if listed == nil {
+		listed = []jobs.Job{}
+	}
+
+	writeJSON(w, http.StatusOK, struct {
+		Jobs   []jobs.Job `json:"jobs"`
+		Limit  int        `json:"limit"`
+		Offset int        `json:"offset"`
+	}{
+		Jobs:   listed,
+		Limit:  limit,
+		Offset: offset,
+	})
+}
+
+func (s *Server) handleListAttempts(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+
+	principal, _ := principalFromContext(r.Context())
+	attempts, err := s.jobs.ListAttemptsForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		s.logger.Error("failed to list job attempts",
+			"request_id", requestIDFromContext(r.Context()),
+			"job_id", id,
+			"error", err,
+		)
+		writeJSONError(w, http.StatusInternalServerError, "failed to retrieve job attempts")
+		return
+	}
+	if attempts == nil {
+		attempts = []jobs.Attempt{}
+	}
+
+	writeJSON(w, http.StatusOK, struct {
+		Attempts []jobs.Attempt `json:"attempts"`
+	}{Attempts: attempts})
+}
+
+func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	job, err := s.jobs.CancelForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		if errors.Is(err, jobs.ErrNotCancelable) {
+			writeJSONError(w, http.StatusConflict, "job cannot be canceled in its current state")
+			return
+		}
+		s.logger.Error("failed to cancel job", "request_id", requestIDFromContext(r.Context()), "job_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to cancel job")
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+type queueConfigRequest struct {
+	Name               string  `json:"name"` // accepted for echo-compatibility; the path name wins
+	MaxConcurrency     *int    `json:"max_concurrency"`
+	DefaultMaxAttempts *int    `json:"default_max_attempts"`
+	RetryBaseDelay     *string `json:"retry_base_delay"`
+	RetryMaxDelay      *string `json:"retry_max_delay"`
+}
+
+type queueConfigResponse struct {
+	Name               string  `json:"name"`
+	MaxConcurrency     *int    `json:"max_concurrency,omitempty"`
+	DefaultMaxAttempts *int    `json:"default_max_attempts,omitempty"`
+	RetryBaseDelay     *string `json:"retry_base_delay,omitempty"`
+	RetryMaxDelay      *string `json:"retry_max_delay,omitempty"`
+}
+
+func toQueueConfigResponse(cfg jobs.QueueConfig) queueConfigResponse {
+	resp := queueConfigResponse{Name: cfg.Name, MaxConcurrency: cfg.MaxConcurrency, DefaultMaxAttempts: cfg.DefaultMaxAttempts}
+	if cfg.RetryBaseDelay != nil {
+		s := cfg.RetryBaseDelay.String()
+		resp.RetryBaseDelay = &s
+	}
+	if cfg.RetryMaxDelay != nil {
+		s := cfg.RetryMaxDelay.String()
+		resp.RetryMaxDelay = &s
+	}
+	return resp
+}
+
+func (s *Server) handleGetQueue(w http.ResponseWriter, r *http.Request) {
+	name, err := jobs.NormalizeQueueName(chi.URLParam(r, "name"))
+	if err != nil {
+		msg := strings.TrimPrefix(err.Error(), jobs.ErrInvalidInput.Error()+": ")
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	cfg, err := s.jobs.GetQueueConfigForProject(r.Context(), principal.ProjectID, name)
+	if err != nil {
+		if errors.Is(err, jobs.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "queue not found")
+			return
+		}
+		s.logger.Error("failed to get queue", "request_id", requestIDFromContext(r.Context()), "queue", name, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to retrieve queue")
+		return
+	}
+	writeJSON(w, http.StatusOK, toQueueConfigResponse(cfg))
+}
+
+func (s *Server) handleUpdateQueue(w http.ResponseWriter, r *http.Request) {
+	name, err := jobs.NormalizeQueueName(chi.URLParam(r, "name"))
+	if err != nil {
+		msg := strings.TrimPrefix(err.Error(), jobs.ErrInvalidInput.Error()+": ")
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJobBodyBytes)
+	var req queueConfigRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+		return
+	}
+
+	update := jobs.QueueConfigUpdate{MaxConcurrency: req.MaxConcurrency, DefaultMaxAttempts: req.DefaultMaxAttempts}
+	if req.MaxConcurrency != nil && (*req.MaxConcurrency < 1 || *req.MaxConcurrency > 10000) {
+		writeJSONError(w, http.StatusBadRequest, "max_concurrency must be between 1 and 10000")
+		return
+	}
+	if req.DefaultMaxAttempts != nil && (*req.DefaultMaxAttempts < jobs.MinAttempts || *req.DefaultMaxAttempts > jobs.MaxAttempts) {
+		writeJSONError(w, http.StatusBadRequest, "default_max_attempts must be between 1 and 20")
+		return
+	}
+	parseDelay := func(raw *string, field string) (*int64, error) {
+		if raw == nil {
+			return nil, nil
+		}
+		d, err := time.ParseDuration(strings.TrimSpace(*raw))
+		if err != nil || d <= 0 {
+			return nil, err
+		}
+		ms := d.Milliseconds()
+		if ms <= 0 {
+			return nil, err
+		}
+		return &ms, nil
+	}
+	baseMs, err := parseDelay(req.RetryBaseDelay, "retry_base_delay")
+	if err != nil || (req.RetryBaseDelay != nil && baseMs == nil) {
+		writeJSONError(w, http.StatusBadRequest, "retry_base_delay must be a positive duration")
+		return
+	}
+	maxMs, err := parseDelay(req.RetryMaxDelay, "retry_max_delay")
+	if err != nil || (req.RetryMaxDelay != nil && maxMs == nil) {
+		writeJSONError(w, http.StatusBadRequest, "retry_max_delay must be a positive duration")
+		return
+	}
+	if baseMs != nil && maxMs != nil && *maxMs < *baseMs {
+		writeJSONError(w, http.StatusBadRequest, "retry_max_delay must be greater than or equal to retry_base_delay")
+		return
+	}
+	update.RetryBaseDelayMs = baseMs
+	update.RetryMaxDelayMs = maxMs
+
+	principal, _ := principalFromContext(r.Context())
+	cfg, err := s.jobs.UpdateQueueConfigForProject(r.Context(), principal.ProjectID, name, update)
+	if err != nil {
+		if errors.Is(err, jobs.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
+			return
+		}
+		s.logger.Error("failed to update queue", "request_id", requestIDFromContext(r.Context()), "queue", name, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to update queue")
+		return
+	}
+	writeJSON(w, http.StatusOK, toQueueConfigResponse(cfg))
 }
 
 type errorResponse struct {
@@ -306,4 +663,353 @@ func generateRequestID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+// --- Authentication ---
+
+func principalFromContext(ctx context.Context) (auth.Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(auth.Principal)
+	return p, ok
+}
+
+func bearerToken(r *http.Request) string {
+	header := r.Header.Get("Authorization")
+	if len(header) < 8 || !strings.EqualFold(header[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(header[7:])
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.authenticator == nil {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		token := bearerToken(r)
+		principal, err := s.authenticator.Verify(r.Context(), token)
+		if err != nil {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		ctx := context.WithValue(r.Context(), principalKey{}, principal)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) bootstrapMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.bootstrapToken == "" {
+			writeJSONError(w, http.StatusNotFound, "route not found")
+			return
+		}
+		provided := bearerToken(r)
+		if subtle.ConstantTimeCompare([]byte(s.bootstrapToken), []byte(provided)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+type createdKeyResponse struct {
+	ID        string     `json:"id"`
+	ProjectID string     `json:"project_id"`
+	Name      string     `json:"name"`
+	Prefix    string     `json:"prefix"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	APIKey    string     `json:"api_key"`
+}
+
+func toCreatedKeyResponse(created auth.CreatedKey) createdKeyResponse {
+	return createdKeyResponse{
+		ID:        created.APIKey.ID,
+		ProjectID: created.APIKey.ProjectID,
+		Name:      created.APIKey.Name,
+		Prefix:    created.APIKey.Prefix,
+		CreatedAt: created.APIKey.CreatedAt,
+		ExpiresAt: created.APIKey.ExpiresAt,
+		APIKey:    created.Plaintext,
+	}
+}
+
+type createAPIKeyRequest struct {
+	Name      string     `json:"name"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+func decodeAPIKeyRequest(w http.ResponseWriter, r *http.Request) (createAPIKeyRequest, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJobBodyBytes)
+	var req createAPIKeyRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return req, false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+		return req, false
+	}
+	if _, err := auth.NormalizeKeyName(req.Name); err != nil {
+		msg := strings.TrimPrefix(err.Error(), auth.ErrInvalidInput.Error()+": ")
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return req, false
+	}
+	return req, true
+}
+
+func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api key management unavailable")
+		return
+	}
+	req, ok := decodeAPIKeyRequest(w, r)
+	if !ok {
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	created, err := s.keys.CreateAPIKey(r.Context(), principal.ProjectID, req.Name, req.ExpiresAt)
+	if err != nil {
+		if errors.Is(err, auth.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
+			return
+		}
+		s.logger.Error("failed to create api key", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to create api key")
+		return
+	}
+	writeJSON(w, http.StatusCreated, toCreatedKeyResponse(created))
+}
+
+func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api key management unavailable")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	keys, err := s.keys.ListAPIKeys(r.Context(), principal.ProjectID)
+	if err != nil {
+		s.logger.Error("failed to list api keys", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to list api keys")
+		return
+	}
+	if keys == nil {
+		keys = []auth.APIKey{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		APIKeys []auth.APIKey `json:"api_keys"`
+	}{APIKeys: keys})
+}
+
+func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api key management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid api key id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	if err := s.keys.RevokeAPIKey(r.Context(), principal.ProjectID, id); err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "api key not found")
+			return
+		}
+		s.logger.Error("failed to revoke api key", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to revoke api key")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "revoked": true})
+}
+
+func (s *Server) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api key management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid api key id")
+		return
+	}
+	var req createAPIKeyRequest
+	if r.ContentLength != 0 {
+		var ok bool
+		req, ok = decodeAPIKeyRequest(w, r)
+		if !ok {
+			return
+		}
+	}
+	principal, _ := principalFromContext(r.Context())
+	created, err := s.keys.RotateAPIKey(r.Context(), principal.ProjectID, id, req.ExpiresAt)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "api key not found")
+			return
+		}
+		if errors.Is(err, auth.ErrInvalidKey) {
+			writeJSONError(w, http.StatusConflict, "api key is already revoked")
+			return
+		}
+		s.logger.Error("failed to rotate api key", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to rotate api key")
+		return
+	}
+	writeJSON(w, http.StatusCreated, toCreatedKeyResponse(created))
+}
+
+func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "project provisioning unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJobBodyBytes)
+	var req struct {
+		Name string `json:"name"`
+	}
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	name, err := auth.NormalizeProjectName(req.Name)
+	if err != nil {
+		msg := strings.TrimPrefix(err.Error(), auth.ErrInvalidInput.Error()+": ")
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	project, err := s.keys.CreateProject(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, auth.ErrProjectExists) {
+			writeJSONError(w, http.StatusConflict, "project already exists")
+			return
+		}
+		s.logger.Error("failed to create project", "request_id", requestIDFromContext(r.Context()), "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to create project")
+		return
+	}
+	writeJSON(w, http.StatusCreated, project)
+}
+
+func (s *Server) handleAdminCreateAPIKey(w http.ResponseWriter, r *http.Request) {
+	if s.keys == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "api key provisioning unavailable")
+		return
+	}
+	projectID := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(projectID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid project id")
+		return
+	}
+	req, ok := decodeAPIKeyRequest(w, r)
+	if !ok {
+		return
+	}
+	created, err := s.keys.CreateAPIKey(r.Context(), projectID, req.Name, req.ExpiresAt)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "project not found")
+			return
+		}
+		s.logger.Error("failed to create api key (admin)", "request_id", requestIDFromContext(r.Context()), "project_id", projectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to create api key")
+		return
+	}
+	writeJSON(w, http.StatusCreated, toCreatedKeyResponse(created))
+}
+
+// --- Rate limiting ---
+//
+// Two independent fixed-window buckets guard /v1: a per-IP bucket applied
+// before authentication (so unauthenticated floods are throttled too) and
+// a per-project bucket applied after authentication. Redis failures fail
+// open (request allowed, structured warning logged); Postgres quotas
+// remain authoritative for resource protection.
+
+func clientIP(r *http.Request) string {
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		ip := strings.TrimSpace(strings.Split(forwarded, ",")[0])
+		if ip != "" {
+			return ip
+		}
+	}
+	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+		return real
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// applyRateLimit checks one bucket. It returns false when the request must
+// be rejected (429 already written). Headers are set for both outcomes.
+func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, bucket string) bool {
+	if s.limiter == nil || s.rateLimitRequests <= 0 || s.rateLimitWindow <= 0 {
+		return true
+	}
+	result, err := s.limiter.AllowRateLimit(r.Context(), bucket, s.rateLimitRequests, s.rateLimitWindow)
+	if err != nil {
+		s.logger.Warn("rate limiter unavailable; failing open",
+			"request_id", requestIDFromContext(r.Context()),
+			"bucket_kind", strings.SplitN(bucket, ":", 2)[0],
+			"error", err,
+		)
+		return true
+	}
+	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(result.Limit))
+	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(result.Remaining))
+	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(result.ResetUnix, 10))
+	if !result.Allowed {
+		retryAfter := int(result.RetryAfter.Seconds())
+		if result.RetryAfter > 0 && retryAfter < 1 {
+			retryAfter = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeJSONErrorWithCode(w, http.StatusTooManyRequests, "rate limit exceeded", "rate_limited")
+		return false
+	}
+	return true
+}
+
+func (s *Server) ipRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.applyRateLimit(w, r, "ip:"+clientIP(r)) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) projectRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, ok := principalFromContext(r.Context())
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !s.applyRateLimit(w, r, "project:"+principal.ProjectID) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSONErrorWithCode(w http.ResponseWriter, status int, message, code string) {
+	writeJSON(w, status, struct {
+		Error string `json:"error"`
+		Code  string `json:"code,omitempty"`
+	}{Error: message, Code: code})
+}
+
+func writeQuotaExceeded(w http.ResponseWriter, err error) {
+	writeJSONErrorWithCode(w, http.StatusTooManyRequests, err.Error(), "quota_exceeded")
 }

@@ -90,23 +90,33 @@ func (c *Client) Read(ctx context.Context, consumer string, count int64, block t
 }
 
 // ClaimStale transfers ownership of pending messages idle for longer than minIdle
-// to consumer.
+// to consumer. It follows XAUTOCLAIM cursors so fresh entries at the front of
+// the pending list cannot starve older stale messages.
 func (c *Client) ClaimStale(ctx context.Context, consumer string, minIdle time.Duration, count int64) ([]Message, error) {
-	msgs, _, err := c.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
-		Stream:   c.stream,
-		Group:    c.group,
-		Consumer: consumer,
-		MinIdle:  minIdle,
-		Start:    "0-0",
-		Count:    count,
-	}).Result()
-	if err != nil {
-		return nil, fmt.Errorf("xautoclaim: %w", err)
+	if count <= 0 {
+		count = 100
 	}
-
-	messages := make([]Message, 0, len(msgs))
-	for _, msg := range msgs {
-		messages = append(messages, parseMessage(msg))
+	start := "0-0"
+	var messages []Message
+	for {
+		msgs, next, err := c.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   c.stream,
+			Group:    c.group,
+			Consumer: consumer,
+			MinIdle:  minIdle,
+			Start:    start,
+			Count:    count,
+		}).Result()
+		if err != nil {
+			return nil, fmt.Errorf("xautoclaim: %w", err)
+		}
+		for _, msg := range msgs {
+			messages = append(messages, parseMessage(msg))
+		}
+		if next == "0-0" || next == "" {
+			break
+		}
+		start = next
 	}
 	return messages, nil
 }
