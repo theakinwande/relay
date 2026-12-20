@@ -26,21 +26,41 @@ func (c Config) Addr() string {
 }
 
 func Load() (Config, error) {
+	return loadFrom(".env")
+}
+
+func loadFrom(dotEnvPath string) (Config, error) {
+	var fileEnv map[string]string
 	if env := os.Getenv("APP_ENV"); env == "" || env == "development" {
-		if err := loadDotEnv(".env"); err != nil {
+		var err error
+		fileEnv, err = parseDotEnv(dotEnvPath)
+		if err != nil {
 			return Config{}, err
 		}
 	}
 
+	lookup := func(key string) (string, bool) {
+		if val, ok := os.LookupEnv(key); ok {
+			return val, true
+		}
+		val, ok := fileEnv[key]
+		return val, ok
+	}
+
 	var errs []error
 	cfg := Config{
-		AppEnv:          envOrDefault("APP_ENV", "development"),
+		AppEnv:          lookupOrDefault(lookup, "APP_ENV", "development"),
 		AppPort:         8080,
-		DatabaseURL:     strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		RedisAddr:       envOrDefault("REDIS_ADDR", "localhost:6379"),
-		RedisPassword:   os.Getenv("REDIS_PASSWORD"),
+		RedisAddr:       lookupOrDefault(lookup, "REDIS_ADDR", "localhost:6379"),
 		RedisDB:         0,
 		ShutdownTimeout: 10 * time.Second,
+	}
+
+	if val, ok := lookup("DATABASE_URL"); ok {
+		cfg.DatabaseURL = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("REDIS_PASSWORD"); ok {
+		cfg.RedisPassword = val
 	}
 
 	switch cfg.AppEnv {
@@ -49,10 +69,11 @@ func Load() (Config, error) {
 		errs = append(errs, fmt.Errorf("invalid APP_ENV %q: must be one of development, test, staging, production", cfg.AppEnv))
 	}
 
-	if raw := strings.TrimSpace(os.Getenv("APP_PORT")); raw != "" {
-		port, err := strconv.Atoi(raw)
+	if raw, ok := lookup("APP_PORT"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		port, err := strconv.Atoi(trimmed)
 		if err != nil || port < 1 || port > 65535 {
-			errs = append(errs, fmt.Errorf("invalid APP_PORT %q: must be an integer between 1 and 65535", raw))
+			errs = append(errs, fmt.Errorf("invalid APP_PORT %q: must be an integer between 1 and 65535", trimmed))
 		} else {
 			cfg.AppPort = port
 		}
@@ -67,19 +88,21 @@ func Load() (Config, error) {
 		}
 	}
 
-	if raw := strings.TrimSpace(os.Getenv("REDIS_DB")); raw != "" {
-		db, err := strconv.Atoi(raw)
+	if raw, ok := lookup("REDIS_DB"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		db, err := strconv.Atoi(trimmed)
 		if err != nil || db < 0 {
-			errs = append(errs, fmt.Errorf("invalid REDIS_DB %q: must be a non-negative integer", raw))
+			errs = append(errs, fmt.Errorf("invalid REDIS_DB %q: must be a non-negative integer", trimmed))
 		} else {
 			cfg.RedisDB = db
 		}
 	}
 
-	if raw := strings.TrimSpace(os.Getenv("SHUTDOWN_TIMEOUT")); raw != "" {
-		timeout, err := time.ParseDuration(raw)
+	if raw, ok := lookup("SHUTDOWN_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		timeout, err := time.ParseDuration(trimmed)
 		if err != nil || timeout <= 0 {
-			errs = append(errs, fmt.Errorf("invalid SHUTDOWN_TIMEOUT %q: must be a positive duration", raw))
+			errs = append(errs, fmt.Errorf("invalid SHUTDOWN_TIMEOUT %q: must be a positive duration", trimmed))
 		} else {
 			cfg.ShutdownTimeout = timeout
 		}
@@ -92,24 +115,27 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-func envOrDefault(key, fallback string) string {
-	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-		return value
+func lookupOrDefault(lookup func(string) (string, bool), key, fallback string) string {
+	if val, ok := lookup(key); ok {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			return trimmed
+		}
 	}
 	return fallback
 }
 
-// loadDotEnv reads KEY=VALUE pairs from path without overriding variables already set in the process environment.
-func loadDotEnv(path string) error {
+// parseDotEnv reads KEY=VALUE pairs from path without mutating process environment state.
+func parseDotEnv(path string) (map[string]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("open %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
 
+	values := make(map[string]string)
 	scanner := bufio.NewScanner(f)
 	for lineNum := 1; scanner.Scan(); lineNum++ {
 		line := strings.TrimSpace(scanner.Text())
@@ -117,32 +143,48 @@ func loadDotEnv(path string) error {
 			continue
 		}
 
-		line = strings.TrimPrefix(line, "export ")
-		key, val, ok := strings.Cut(line, "=")
+		if strings.HasPrefix(line, "export") && len(line) > len("export") && (line[len("export")] == ' ' || line[len("export")] == '\t') {
+			line = strings.TrimSpace(line[len("export"):])
+		}
+
+		key, rawVal, ok := strings.Cut(line, "=")
 		if !ok {
-			return fmt.Errorf("%s line %d: expected KEY=VALUE", path, lineNum)
+			return nil, fmt.Errorf("%s line %d: expected KEY=VALUE", path, lineNum)
 		}
 
 		key = strings.TrimSpace(key)
 		if key == "" {
-			return fmt.Errorf("%s line %d: empty key", path, lineNum)
+			return nil, fmt.Errorf("%s line %d: empty key", path, lineNum)
 		}
 
-		val = strings.TrimSpace(val)
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
+		val, err := parseDotEnvValue(strings.TrimSpace(rawVal))
+		if err != nil {
+			return nil, fmt.Errorf("%s line %d: %w", path, lineNum, err)
 		}
 
-		if _, exists := os.LookupEnv(key); !exists {
-			if err := os.Setenv(key, val); err != nil {
-				return fmt.Errorf("%s line %d: set %s: %w", path, lineNum, key, err)
-			}
-		}
+		values[key] = val
 	}
 
 	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	return nil
+	return values, nil
+}
+
+func parseDotEnvValue(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if raw[0] == '"' || raw[0] == '\'' {
+		quote := raw[0]
+		if len(raw) < 2 || raw[len(raw)-1] != quote {
+			return "", errors.New("unclosed quote")
+		}
+		return raw[1 : len(raw)-1], nil
+	}
+	if idx := strings.Index(raw, " #"); idx != -1 {
+		return strings.TrimSpace(raw[:idx]), nil
+	}
+	return raw, nil
 }

@@ -16,7 +16,7 @@ go install github.com/pressly/goose/v3/cmd/goose@latest
 ## First-time setup
 
 ``` bash
-git clone https://github.com/YOUR_USERNAME/relay.git
+git clone https://github.com/theakinwande/relay.git
 cd relay
 
 cp .env.example .env

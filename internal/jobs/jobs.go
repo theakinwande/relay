@@ -7,17 +7,18 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	MaxQueueLen    = 100
-	MaxTaskNameLen = 255
-	MinPriority    = 0
-	MaxPriority    = 10
-	MinAttempts    = 1
-	MaxAttempts    = 20
-	DefaultMaxAtt  = 3
+	MaxQueueLen        = 100
+	MaxTaskNameLen     = 255
+	MinPriority        = 0
+	MaxPriority        = 10
+	MinAttempts        = 1
+	MaxAttempts        = 20
+	DefaultMaxAttempts = 3
 )
 
 var (
@@ -72,10 +73,16 @@ func (r CreateRequest) Validate() (CreateInput, error) {
 	if queue == "" || utf8.RuneCountInString(queue) > MaxQueueLen {
 		return CreateInput{}, fmt.Errorf("%w: queue must be between 1 and %d characters", ErrInvalidInput, MaxQueueLen)
 	}
+	if hasControlChar(queue) {
+		return CreateInput{}, fmt.Errorf("%w: queue must not contain control characters", ErrInvalidInput)
+	}
 
 	taskName := strings.TrimSpace(r.TaskName)
 	if taskName == "" || utf8.RuneCountInString(taskName) > MaxTaskNameLen {
 		return CreateInput{}, fmt.Errorf("%w: task_name must be between 1 and %d characters", ErrInvalidInput, MaxTaskNameLen)
+	}
+	if hasControlChar(taskName) {
+		return CreateInput{}, fmt.Errorf("%w: task_name must not contain control characters", ErrInvalidInput)
 	}
 
 	payload := bytes.TrimSpace(r.Payload)
@@ -84,6 +91,9 @@ func (r CreateRequest) Validate() (CreateInput, error) {
 	}
 	if !json.Valid(payload) {
 		return CreateInput{}, fmt.Errorf("%w: payload must be valid JSON", ErrInvalidInput)
+	}
+	if containsJSONNullByte(payload) {
+		return CreateInput{}, fmt.Errorf("%w: payload must not contain null characters (\\u0000)", ErrInvalidInput)
 	}
 
 	priority := 0
@@ -94,7 +104,7 @@ func (r CreateRequest) Validate() (CreateInput, error) {
 		priority = *r.Priority
 	}
 
-	maxAttempts := DefaultMaxAtt
+	maxAttempts := DefaultMaxAttempts
 	if r.MaxAttempts != nil {
 		if *r.MaxAttempts < MinAttempts || *r.MaxAttempts > MaxAttempts {
 			return CreateInput{}, fmt.Errorf("%w: max_attempts must be between %d and %d", ErrInvalidInput, MinAttempts, MaxAttempts)
@@ -109,6 +119,35 @@ func (r CreateRequest) Validate() (CreateInput, error) {
 		Priority:    priority,
 		MaxAttempts: maxAttempts,
 	}, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsJSONNullByte detects unescaped \x00 or \u0000 escapes rejected by PostgreSQL JSONB.
+// Escaped backslashes (\\u0000) are preserved because they represent literal text.
+func containsJSONNullByte(payload []byte) bool {
+	for i := 0; i < len(payload); i++ {
+		if payload[i] == 0 {
+			return true
+		}
+		if payload[i] == '\\' {
+			if i+1 < len(payload) && payload[i+1] == '\\' {
+				i++
+				continue
+			}
+			if i+6 <= len(payload) && bytes.EqualFold(payload[i:i+6], []byte(`\u0000`)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsValidUUID validates standard 8-4-4-4-12 hexadecimal UUID strings.

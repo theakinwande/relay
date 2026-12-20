@@ -30,7 +30,7 @@ func TestCreateRequestValidate(t *testing.T) {
 				TaskName:    "send_welcome",
 				Payload:     json.RawMessage(`{"email":"dev@example.com"}`),
 				Priority:    0,
-				MaxAttempts: 3,
+				MaxAttempts: DefaultMaxAttempts,
 			},
 		},
 		{
@@ -51,6 +51,23 @@ func TestCreateRequestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "valid explicit lower bounds and escaped backslash before u0000",
+			req: CreateRequest{
+				Queue:       strings.Repeat("é", MaxQueueLen),
+				TaskName:    "task",
+				Payload:     json.RawMessage(`{"text":"\\u0000"}`),
+				Priority:    intPtr(0),
+				MaxAttempts: intPtr(1),
+			},
+			want: CreateInput{
+				Queue:       strings.Repeat("é", MaxQueueLen),
+				TaskName:    "task",
+				Payload:     json.RawMessage(`{"text":"\\u0000"}`),
+				Priority:    0,
+				MaxAttempts: 1,
+			},
+		},
+		{
 			name: "empty queue",
 			req: CreateRequest{
 				Queue:    "   ",
@@ -60,9 +77,18 @@ func TestCreateRequestValidate(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "queue too long",
+			name: "queue too long in runes",
 			req: CreateRequest{
-				Queue:    strings.Repeat("a", MaxQueueLen+1),
+				Queue:    strings.Repeat("é", MaxQueueLen+1),
+				TaskName: "task",
+				Payload:  json.RawMessage(`{}`),
+			},
+			wantErr: true,
+		},
+		{
+			name: "queue control character",
+			req: CreateRequest{
+				Queue:    "emails\nfake",
 				TaskName: "task",
 				Payload:  json.RawMessage(`{}`),
 			},
@@ -82,6 +108,15 @@ func TestCreateRequestValidate(t *testing.T) {
 			req: CreateRequest{
 				Queue:    "emails",
 				TaskName: strings.Repeat("t", MaxTaskNameLen+1),
+				Payload:  json.RawMessage(`{}`),
+			},
+			wantErr: true,
+		},
+		{
+			name: "task name control character",
+			req: CreateRequest{
+				Queue:    "emails",
+				TaskName: "send\temail",
 				Payload:  json.RawMessage(`{}`),
 			},
 			wantErr: true,
@@ -109,6 +144,15 @@ func TestCreateRequestValidate(t *testing.T) {
 				Queue:    "emails",
 				TaskName: "send",
 				Payload:  json.RawMessage(`{bad`),
+			},
+			wantErr: true,
+		},
+		{
+			name: "payload with json null byte escape",
+			req: CreateRequest{
+				Queue:    "emails",
+				TaskName: "send",
+				Payload:  json.RawMessage(`{"text":"bad\u0000value"}`),
 			},
 			wantErr: true,
 		},
@@ -186,6 +230,7 @@ func TestIsValidUUID(t *testing.T) {
 		{"550E8400-E29B-41D4-A716-446655440000", true},
 		{"", false},
 		{"not-a-uuid", false},
+		{"00000000-0000-4000-8000-00000000000", false},
 		{"00000000-0000-4000-8000-00000000000g", false},
 		{"00000000_0000_4000_8000_000000000001", false},
 		{"00000000-0000-4000-8000-0000000000011", false},

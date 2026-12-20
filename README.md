@@ -90,7 +90,7 @@ go install github.com/pressly/goose/v3/cmd/goose@latest
 1.  Clone the repository and enter the project directory.
 
     ``` bash
-    git clone https://github.com/YOUR_USERNAME/relay.git
+    git clone https://github.com/theakinwande/relay.git
     cd relay
     ```
 
@@ -198,6 +198,9 @@ make tidy           # Tidy Go dependencies
 -   [x] Job submission endpoint
 -   [x] Job retrieval endpoint
 -   [x] Health and readiness endpoints
+-   [x] Strict startup configuration validation
+-   [x] Structured logging and request IDs
+-   [x] Unit tests for config, validation, and HTTP handlers (PostgreSQL repository integration test requires `RELAY_TEST_DATABASE_URL`)
 -   [ ] Authentication and API keys
 -   [ ] Job listing and pagination
 -   [ ] Request idempotency implementation

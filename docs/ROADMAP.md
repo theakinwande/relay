@@ -18,7 +18,7 @@ and durable API.
 -   [x] `GET /readyz`
 -   [x] `POST /v1/jobs`
 -   [x] `GET /v1/jobs/{id}`
--   [x] Automated handler and repository tests (PostgreSQL repository test runs when `RELAY_TEST_DATABASE_URL` is set)
+-   [x] Automated handler and config/validation unit tests (`TestRepositoryCreateAndGetByID` is written and skips unless `RELAY_TEST_DATABASE_URL` is set)
 -   [x] Strict startup configuration validation
 -   [x] Structured logging and request IDs
 

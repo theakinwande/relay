@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,37 +30,65 @@ func TestRepositoryCreateAndGetByID(t *testing.T) {
 	defer pool.Close()
 
 	repo := jobs.NewRepository(pool)
-
-	created, err := repo.Create(ctx, jobs.CreateInput{
-		Queue:       "integration-emails",
-		TaskName:    "send_test_email",
-		Payload:     json.RawMessage(`{"email":"test@example.com"}`),
-		Priority:    5,
-		MaxAttempts: 3,
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
+	queueName := fmt.Sprintf("integration-emails-%d", time.Now().UnixNano())
 
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		_, _ = pool.Exec(cleanupCtx, "DELETE FROM jobs WHERE id = $1", created.ID)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM jobs WHERE queue_id IN (SELECT id FROM queues WHERE name = $1)", queueName)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM queues WHERE name = $1", queueName)
 	})
 
-	if !jobs.IsValidUUID(created.ID) {
-		t.Fatalf("created ID %q is not a valid UUID", created.ID)
+	// Exercise concurrent queue creation for a brand new queue name.
+	const workers = 5
+	errCh := make(chan error, workers)
+	idCh := make(chan string, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			job, createErr := repo.Create(ctx, jobs.CreateInput{
+				Queue:       queueName,
+				TaskName:    "send_test_email",
+				Payload:     json.RawMessage(fmt.Sprintf(`["item-%d"]`, n)),
+				Priority:    5,
+				MaxAttempts: 3,
+			})
+			if createErr != nil {
+				errCh <- createErr
+				return
+			}
+			idCh <- job.ID
+		}(i)
 	}
-	if created.Status != jobs.StatusPending {
-		t.Fatalf("status = %q, want %q", created.Status, jobs.StatusPending)
+	wg.Wait()
+	close(errCh)
+	close(idCh)
+
+	for createErr := range errCh {
+		t.Fatalf("concurrent Create failed: %v", createErr)
 	}
 
-	fetched, err := repo.GetByID(ctx, created.ID)
+	var firstID string
+	for id := range idCh {
+		if !jobs.IsValidUUID(id) {
+			t.Fatalf("created ID %q is not a valid UUID", id)
+		}
+		if firstID == "" {
+			firstID = id
+		}
+	}
+
+	fetched, err := repo.GetByID(ctx, firstID)
 	if err != nil {
 		t.Fatalf("GetByID: %v", err)
 	}
-	if fetched.ID != created.ID || fetched.Queue != created.Queue || fetched.TaskName != created.TaskName {
-		t.Fatalf("fetched = %+v, want matching created %+v", fetched, created)
+	if fetched.Queue != queueName || fetched.Status != jobs.StatusPending {
+		t.Fatalf("unexpected fetched job: %+v", fetched)
+	}
+	if fetched.CreatedAt.Location() != time.UTC || fetched.UpdatedAt.Location() != time.UTC {
+		t.Fatalf("expected UTC timestamps, got %v / %v", fetched.CreatedAt, fetched.UpdatedAt)
 	}
 
 	_, err = repo.GetByID(ctx, "00000000-0000-4000-8000-000000000099")

@@ -75,15 +75,16 @@ Request:
 
   Field            Type           Required Rules
   ---------------- ------------ ---------- -----------------------------------
-  `queue`          string              Yes Non-empty, maximum 100 characters
-  `task_name`      string              Yes Non-empty, maximum 255 characters
-  `payload`        JSON value          Yes Must be valid JSON (non-null)
+  `queue`          string              Yes Non-empty, max 100 chars, no control characters
+  `task_name`      string              Yes Non-empty, max 255 chars, no control characters
+  `payload`        JSON value          Yes Valid non-null JSON (no `\u0000` characters)
   `priority`       integer              No 0--10; defaults to 0
   `max_attempts`   integer              No 1--20; defaults to 3 when omitted
 
 Explicitly passing `"max_attempts": 0` returns `400 Bad Request`. A JSON
 object is recommended for `payload`, although the current validation
-accepts any non-null valid JSON value.
+accepts any non-null valid JSON value without `\u0000` (which PostgreSQL
+`JSONB` rejects). Top-level request bodies must be a single JSON object.
 
 Successful response: `201 Created`
 
@@ -114,6 +115,10 @@ Possible errors:
   ----------------------------------- -----------------------------------
   `400 Bad Request`                   Invalid JSON, unknown fields,
                                       invalid values, or oversized body
+
+  `404 Not Found`                   Unknown route
+
+  `405 Method Not Allowed`            Unsupported HTTP method
 
   `500 Internal Server Error`         Job could not be persisted
   -----------------------------------------------------------------------

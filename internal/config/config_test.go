@@ -31,7 +31,7 @@ func clearEnv(t *testing.T) {
 
 func TestLoadDefaults(t *testing.T) {
 	clearEnv(t)
-	t.Setenv("DATABASE_URL", "postgres://relay:secret@localhost:5432/relay?sslmode=disable")
+	t.Setenv("DATABASE_URL", "postgresql://relay:secret@localhost:5432/relay?sslmode=disable")
 
 	cfg, err := Load()
 	if err != nil {
@@ -75,6 +75,11 @@ func TestLoadValidationErrors(t *testing.T) {
 			wantSub: "invalid DATABASE_URL",
 		},
 		{
+			name:    "empty database host",
+			env:     map[string]string{"DATABASE_URL": "postgres:///relay"},
+			wantSub: "invalid DATABASE_URL",
+		},
+		{
 			name: "invalid app env",
 			env: map[string]string{
 				"APP_ENV":      "unknown",
@@ -83,7 +88,23 @@ func TestLoadValidationErrors(t *testing.T) {
 			wantSub: "invalid APP_ENV",
 		},
 		{
-			name: "invalid port",
+			name: "port zero",
+			env: map[string]string{
+				"APP_PORT":     "0",
+				"DATABASE_URL": "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid APP_PORT",
+		},
+		{
+			name: "port non-numeric",
+			env: map[string]string{
+				"APP_PORT":     "abc",
+				"DATABASE_URL": "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid APP_PORT",
+		},
+		{
+			name: "port above max",
 			env: map[string]string{
 				"APP_PORT":     "70000",
 				"DATABASE_URL": "postgres://localhost:5432/relay",
@@ -126,7 +147,7 @@ func TestLoadValidationErrors(t *testing.T) {
 	}
 }
 
-func TestLoadDotEnvPrecedence(t *testing.T) {
+func TestLoadFromDotEnvAndNoGlobalMutation(t *testing.T) {
 	clearEnv(t)
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
@@ -134,8 +155,8 @@ func TestLoadDotEnvPrecedence(t *testing.T) {
 	content := strings.Join([]string{
 		"# comment",
 		"",
-		"APP_PORT=9090",
-		"export DATABASE_URL='postgres://from-file@localhost:5432/relay'",
+		"APP_PORT=9090 # inline comment",
+		"export\tDATABASE_URL='postgres://from-file@localhost:5432/relay'",
 		`REDIS_PASSWORD="secret"`,
 	}, "\n")
 	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
@@ -144,29 +165,73 @@ func TestLoadDotEnvPrecedence(t *testing.T) {
 
 	t.Setenv("APP_PORT", "8081")
 
-	if err := loadDotEnv(envPath); err != nil {
-		t.Fatalf("loadDotEnv: %v", err)
+	cfg, err := loadFrom(envPath)
+	if err != nil {
+		t.Fatalf("loadFrom: %v", err)
 	}
 
-	if got := os.Getenv("APP_PORT"); got != "8081" {
-		t.Errorf("APP_PORT = %q, want existing process value %q", got, "8081")
+	if cfg.AppPort != 8081 {
+		t.Errorf("AppPort = %d, want existing process value 8081", cfg.AppPort)
 	}
-	if got := os.Getenv("DATABASE_URL"); got != "postgres://from-file@localhost:5432/relay" {
-		t.Errorf("DATABASE_URL = %q", got)
+	if cfg.DatabaseURL != "postgres://from-file@localhost:5432/relay" {
+		t.Errorf("DatabaseURL = %q", cfg.DatabaseURL)
 	}
-	if got := os.Getenv("REDIS_PASSWORD"); got != "secret" {
-		t.Errorf("REDIS_PASSWORD = %q", got)
+	if cfg.RedisPassword != "secret" {
+		t.Errorf("RedisPassword = %q, want secret", cfg.RedisPassword)
+	}
+	if _, exists := os.LookupEnv("DATABASE_URL"); exists {
+		t.Error("loadFrom mutated global DATABASE_URL")
+	}
+
+	// Verify inline comment works when APP_PORT is not set in process env.
+	_ = os.Unsetenv("APP_PORT")
+	cfg, err = loadFrom(envPath)
+	if err != nil {
+		t.Fatalf("loadFrom without APP_PORT: %v", err)
+	}
+	if cfg.AppPort != 9090 {
+		t.Errorf("AppPort = %d, want 9090 from inline-commented .env line", cfg.AppPort)
 	}
 }
 
-func TestLoadDotEnvMalformed(t *testing.T) {
+func TestLoadFromSkipsDotEnvOutsideDevelopment(t *testing.T) {
+	clearEnv(t)
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("INVALID_LINE\n"), 0o600); err != nil {
+	if err := os.WriteFile(envPath, []byte("DATABASE_URL=postgres://from-file@localhost/relay\n"), 0o600); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
 
-	if err := loadDotEnv(envPath); err == nil {
-		t.Fatal("expected error for malformed .env line, got nil")
+	t.Setenv("APP_ENV", "production")
+	if _, err := loadFrom(envPath); err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") {
+		t.Fatalf("expected DATABASE_URL missing error in production, got %v", err)
+	}
+}
+
+func TestParseDotEnvErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantSub string
+	}{
+		{"missing equals", "INVALID_LINE\n", "expected KEY=VALUE"},
+		{"empty key", "=value\n", "empty key"},
+		{"unclosed double quote", `DATABASE_URL="postgres://localhost/relay`, "unclosed quote"},
+		{"unclosed single quote", `DATABASE_URL='postgres://localhost/relay`, "unclosed quote"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			envPath := filepath.Join(dir, ".env")
+			if err := os.WriteFile(envPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatalf("write .env: %v", err)
+			}
+
+			_, err := parseDotEnv(envPath)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
+			}
+		})
 	}
 }

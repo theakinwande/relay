@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -53,6 +54,13 @@ func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore) 
 	s.router.Use(s.accessLogMiddleware)
 	s.router.Use(s.recoverMiddleware)
 
+	s.router.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusNotFound, "route not found")
+	})
+	s.router.MethodNotAllowed(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	})
+
 	s.router.Get("/healthz", s.handleHealthz)
 	s.router.Get("/readyz", s.handleReadyz)
 	s.router.Route("/v1", func(r chi.Router) {
@@ -95,8 +103,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 
-	var req jobs.CreateRequest
-	if err := dec.Decode(&req); err != nil {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			writeJSONError(w, http.StatusBadRequest, "request body exceeds 1 MiB limit")
@@ -113,6 +121,21 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+		return
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		writeJSONError(w, http.StatusBadRequest, "request body must be a JSON object")
+		return
+	}
+
+	objDec := json.NewDecoder(bytes.NewReader(trimmed))
+	objDec.DisallowUnknownFields()
+
+	var req jobs.CreateRequest
+	if err := objDec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
 
@@ -187,12 +210,28 @@ func writeJSONError(w http.ResponseWriter, status int, message string) {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (r *statusRecorder) WriteHeader(status int) {
+	if r.wroteHeader {
+		return
+	}
 	r.status = status
+	r.wroteHeader = true
 	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {
@@ -235,6 +274,9 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 					"path", r.URL.Path,
 					"panic", rec,
 				)
+				if sr, ok := w.(*statusRecorder); ok && sr.wroteHeader {
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, "internal server error")
 			}
 		}()
@@ -262,8 +304,6 @@ func isSafeRequestID(id string) bool {
 
 func generateRequestID() string {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "unknown"
-	}
+	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
