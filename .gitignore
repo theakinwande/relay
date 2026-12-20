@@ -1,0 +1,18 @@
+# Local environment files
+.env
+.env.local
+
+# Built binaries
+/bin/
+/api
+/worker
+/scheduler
+
+# Go test/coverage artifacts
+coverage.out
+*.test
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
