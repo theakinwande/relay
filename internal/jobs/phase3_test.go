@@ -257,12 +257,14 @@ func TestRepositoryCleanupExpiredJobs(t *testing.T) {
 	// Backdating must not make the processing job eligible: it has no
 	// finished_at and is excluded by status.
 	policy := jobs.RetentionPolicy{Completed: 24 * time.Hour, Dead: 24 * time.Hour, Canceled: 24 * time.Hour}
+	// Other packages share this database and may also have eligible rows, so
+	// the global batch can delete more than the three rows created here.
 	deleted, err := repo.CleanupExpiredJobs(ctx, policy, 100)
 	if err != nil {
 		t.Fatalf("CleanupExpiredJobs: %v", err)
 	}
-	if deleted != 3 {
-		t.Fatalf("deleted = %d, want 3", deleted)
+	if deleted < 3 {
+		t.Fatalf("deleted = %d, want at least 3", deleted)
 	}
 	for _, id := range []string{oldCompleted, oldDead, oldCanceled} {
 		if _, err := repo.GetByID(ctx, id); !errors.Is(err, jobs.ErrNotFound) {

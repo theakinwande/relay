@@ -5,7 +5,7 @@ designed to let applications submit asynchronous work, distribute
 execution across independent workers, recover from failures, and monitor
 job lifecycles.
 
-> Current status: **Phase 4 --- Go SDK, API authentication, and OpenAPI (in progress).**
+> Current status: **Phase 5 --- Scheduling and observability (complete).**
 > The API persists jobs and outbox events transactionally in PostgreSQL.
 > A publisher loop sends outbox events to Redis Streams, and a separate
 > worker process consumes them, records attempts, and executes registered
@@ -16,10 +16,13 @@ job lifecycles.
 > PostgreSQL-based reconciliation/redispatch of stranded pending jobs,
 > queue-level configuration and concurrency limits, and retention cleanup.
 > The Go SDK (`sdk/`), Bearer API-key authentication with project
-> isolation, key rotation/revocation, and the OpenAPI 3.1 specification
-> (`docs/openapi.yaml`) are implemented, including Redis-backed rate
-> limiting (429 + `Retry-After`) and PostgreSQL-enforced project quotas
-> for active jobs, queues, and API keys. Phase 4 is complete.
+> isolation, key rotation/revocation, Redis-backed rate limiting, and
+> PostgreSQL-enforced project quotas are implemented, along with the
+> OpenAPI 3.1 specification (`docs/openapi.yaml`). Phase 5 adds a
+> standalone scheduler process for UTC cron recurring jobs with
+> duplicate-safe occurrences, Prometheus metrics on separate internal
+> loopback listeners, and request correlation IDs propagated from the API
+> through the outbox, Redis Streams, and worker logs.
 
 ## Project goals
 
@@ -65,14 +68,18 @@ decisions.
 .
 ├── cmd/
 │   ├── api/             # HTTP API process
+│   ├── scheduler/       # Recurring-job scheduler process
 │   └── worker/          # Worker and outbox publisher process
 ├── internal/
+│   ├── auth/
 │   ├── config/
 │   ├── database/
 │   ├── http/
 │   ├── jobs/
+│   ├── observability/   # Prometheus metrics and internal listener
 │   ├── outbox/
 │   ├── queue/
+│   ├── schedule/        # Cron parsing, schedule repository, scheduler loop
 │   └── worker/
 ├── migrations/
 ├── docs/
@@ -136,17 +143,23 @@ go install github.com/pressly/goose/v3/cmd/goose@latest
     make migrate-up
     ```
 
-7.  Start the API and worker in separate terminals.
+7.  Start the API, worker, and scheduler in separate terminals.
 
     ``` bash
     make run
     make run-worker
+    make run-scheduler
     ```
 
 The API listens on `http://localhost:8080` by default. The worker process
 also runs the transactional outbox publisher and registers a built-in
 `noop` task handler for local verification. Real task handlers are
-registered in `cmd/worker`.
+registered in `cmd/worker`. The scheduler creates jobs for due recurring
+schedules through the same outbox and Redis Streams pipeline. Prometheus
+metrics are exposed on loopback-only listeners by default:
+`127.0.0.1:9090` (API), `127.0.0.1:9091` (worker), and
+`127.0.0.1:9092` (scheduler); set the corresponding `*_METRICS_ADDR`
+variable to an empty string to disable a listener.
 
 ## API quick start
 
@@ -167,6 +180,7 @@ curl -i http://localhost:8080/readyz
 ``` bash
 curl -i -X POST http://localhost:8080/v1/jobs \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $RELAY_API_KEY" \
   -d '{
     "queue": "emails",
     "task_name": "noop",
@@ -183,21 +197,26 @@ With the worker running, the job is published from the outbox, executed,
 and moved to `completed`. Copy the returned `id`, then retrieve the job:
 
 ``` bash
-curl -i http://localhost:8080/v1/jobs/JOB_UUID
+curl -i http://localhost:8080/v1/jobs/JOB_UUID \
+  -H "Authorization: Bearer $RELAY_API_KEY"
 ```
 
 Inspect attempt failures or the dead-letter detail:
 
 ``` bash
-curl -i http://localhost:8080/v1/jobs/JOB_UUID/attempts
-curl -i 'http://localhost:8080/v1/jobs?queue=emails&status=dead&limit=20&offset=0'
+curl -i http://localhost:8080/v1/jobs/JOB_UUID/attempts \
+  -H "Authorization: Bearer $RELAY_API_KEY"
+curl -i 'http://localhost:8080/v1/jobs?queue=emails&status=dead&limit=20&offset=0' \
+  -H "Authorization: Bearer $RELAY_API_KEY"
 ```
 
-Submit a delayed job with a client idempotency key:
+Submit a delayed job with a client idempotency key and a correlation ID:
 
 ``` bash
 curl -i -X POST http://localhost:8080/v1/jobs \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $RELAY_API_KEY" \
+  -H 'X-Request-ID: req-welcome-123' \
   -d '{
     "queue": "emails",
     "task_name": "noop",
@@ -209,7 +228,33 @@ curl -i -X POST http://localhost:8080/v1/jobs \
 
 Repeating the same request with the same idempotency key returns the
 existing job (`200 OK`) instead of creating a duplicate. Reusing the key
-with different job fields returns `409 Conflict`.
+with different job fields returns `409 Conflict`. The valid
+`X-Request-ID` is echoed in the response, stored as the job's
+`correlation_id`, and carried through outbox events, Redis Streams
+messages, and worker logs.
+
+Create a recurring UTC cron schedule:
+
+``` bash
+curl -i -X POST http://localhost:8080/v1/schedules \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $RELAY_API_KEY" \
+  -d '{
+    "cron": "0 12 * * *",
+    "queue": "emails",
+    "task_name": "noop",
+    "payload": {"report": "daily"},
+    "max_attempts": 3
+  }'
+```
+
+Use `POST /v1/schedules/{id}/pause`, `POST /v1/schedules/{id}/resume`, or
+`DELETE /v1/schedules/{id}` to manage it. Cron expressions are evaluated
+in UTC only (`TZ=`/`CRON_TZ=` prefixes are rejected). Creating schedules
+is subject to `QUOTA_MAX_SCHEDULES` (0 = unlimited; a positive per-project
+`max_schedules` overrides it);
+occurrence history is removed when its generated job expires or the
+schedule is deleted.
 
 See [API Reference](docs/API.md) for current endpoints and validation
 behaviour, and [OpenAPI](docs/openapi.yaml) for the machine-readable
@@ -258,12 +303,14 @@ job, _, err := client.SubmitJob(ctx, relayclient.SubmitJobRequest{
 ## Common commands
 
 ``` bash
-make infra-up       # Start PostgreSQL and Redis
-make infra-down     # Stop infrastructure
-make run            # Run the API
-make run-worker     # Run the worker and outbox publisher
-make build          # Build the API binary
-make build-worker   # Build the worker binary
+make infra-up           # Start PostgreSQL and Redis
+make infra-down         # Stop infrastructure
+make run                # Run the API
+make run-worker         # Run the worker and outbox publisher
+make run-scheduler      # Run the recurring-job scheduler
+make build              # Build the API binary
+make build-worker       # Build the worker binary
+make build-scheduler    # Build the scheduler binary
 make test           # Run tests with the race detector
 make vet            # Run go vet
 make migrate-up     # Apply database migrations
@@ -303,17 +350,25 @@ make tidy           # Tidy Go dependencies
 -   [x] Configurable retry jitter
 -   [x] Authentication and API keys (Bearer, hashed storage, rotation/revocation)
 -   [x] Go SDK and OpenAPI specification
--   [ ] Scheduling and recurring jobs
--   [ ] Go SDK
--   [ ] Dashboard and metrics
+-   [x] Scheduler process and UTC cron-based recurring jobs
+-   [x] Duplicate-safe scheduled occurrences through atomic job/outbox creation
+-   [x] Prometheus metrics with bounded labels on internal listeners
+-   [x] Request correlation IDs propagated through outbox, queue, and worker logs
+-   [x] Execution latency, throughput, queue depth, and worker health metrics
+-   [x] Project schedule quotas and occurrence cleanup with job retention
+-   [ ] Dashboard (Phase 6)
 
 ## Development notes
 
 This is an actively developed project. The current API and worker are a
 functional foundation, not a production-ready hosted service. Do not
 expose the local development credentials or deploy the current processes
-publicly without adding authentication, operational safeguards, metrics,
-and production secrets management.
+publicly without adding TLS, operational safeguards, and production
+secrets management. Prometheus metrics listeners bind to loopback by
+default and should remain on an internal network when deployed; a metrics
+listener that cannot bind its address fails process startup. Cron
+schedules are UTC-only and coalesce missed intervals rather than
+backfilling them.
 
 Read [Development Guide](docs/DEVELOPMENT.md) before contributing and
 [Roadmap](docs/ROADMAP.md) for the planned implementation sequence.

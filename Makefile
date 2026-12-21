@@ -1,4 +1,4 @@
-.PHONY: infra-up infra-down run run-worker build build-worker test vet fmt tidy migrate-up migrate-down
+.PHONY: infra-up infra-down run run-worker run-scheduler build build-worker build-scheduler test vet fmt tidy migrate-up migrate-down
 
 infra-up:
 	docker compose up -d
@@ -12,11 +12,17 @@ run:
 run-worker:
 	go run ./cmd/worker
 
+run-scheduler:
+	go run ./cmd/scheduler
+
 build:
 	go build -o bin/relay-api ./cmd/api
 
 build-worker:
 	go build -o bin/relay-worker ./cmd/worker
+
+build-scheduler:
+	go build -o bin/relay-scheduler ./cmd/scheduler
 
 test:
 	go test -race ./...

@@ -1,10 +1,13 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
 )
 
@@ -604,5 +608,107 @@ func TestWorkerRejectsInvalidJitter(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected jitter validation error")
+	}
+}
+
+func TestWorkerLogsCorrelationID(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	const correlationID = "corr-worker-log-1"
+	store := &fakeStore{
+		beginFn: func(context.Context, string, time.Duration) (jobs.Claim, error) {
+			return jobs.Claim{
+				Job:           jobs.Job{ID: testJobID, TaskName: "ok", CorrelationID: correlationID},
+				AttemptNumber: 1,
+			}, nil
+		},
+		completeFn: func(context.Context, string, int) error { return nil },
+	}
+	source := &fakeSource{}
+	registry := NewRegistry()
+	if err := registry.Register("ok", func(context.Context, jobs.Job) error { return nil }); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	w, err := New(store, source, registry, logger, Config{
+		ID:                "test-worker",
+		Concurrency:       1,
+		HandlerTimeout:    time.Second,
+		VisibilityTimeout: 2 * time.Second,
+		HeartbeatInterval: 10 * time.Millisecond,
+		RetryBaseDelay:    10 * time.Millisecond,
+		RetryMaxDelay:     100 * time.Millisecond,
+		ShutdownTimeout:   time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New worker: %v", err)
+	}
+	w.handleMessage(context.Background(), queue.Message{ID: "1-0", JobID: testJobID, CorrelationID: correlationID})
+	if !strings.Contains(logBuf.String(), `"correlation_id":"`+correlationID+`"`) {
+		t.Fatalf("worker logs missing correlation_id: %s", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), `"msg":"job completed"`) {
+		t.Fatalf("worker logs missing completion entry: %s", logBuf.String())
+	}
+}
+
+func TestWorkerOutcomeMetrics(t *testing.T) {
+	const (
+		okJobID   = "00000000-0000-4000-8000-000000000001"
+		failJobID = "00000000-0000-4000-8000-000000000002"
+		permJobID = "00000000-0000-4000-8000-000000000003"
+	)
+	store := &fakeStore{
+		beginFn: func(_ context.Context, jobID string, _ time.Duration) (jobs.Claim, error) {
+			switch jobID {
+			case okJobID:
+				return jobs.Claim{Job: jobs.Job{ID: jobID, TaskName: "ok", MaxAttempts: 1}, AttemptNumber: 1}, nil
+			case failJobID:
+				return jobs.Claim{Job: jobs.Job{ID: jobID, TaskName: "fail", MaxAttempts: 2}, AttemptNumber: 1}, nil
+			case permJobID:
+				return jobs.Claim{Job: jobs.Job{ID: jobID, TaskName: "perm", MaxAttempts: 2}, AttemptNumber: 1}, nil
+			default:
+				return jobs.Claim{}, jobs.ErrNotRunnable
+			}
+		},
+		completeFn: func(context.Context, string, int) error { return nil },
+		failFn:     func(context.Context, string, int, string, bool, jobs.RetryPolicy) error { return nil },
+	}
+	source := &fakeSource{}
+	registry := NewRegistry()
+	if err := registry.Register("ok", func(context.Context, jobs.Job) error { return nil }); err != nil {
+		t.Fatalf("Register ok: %v", err)
+	}
+	if err := registry.Register("fail", func(context.Context, jobs.Job) error { return errors.New("transient") }); err != nil {
+		t.Fatalf("Register fail: %v", err)
+	}
+	if err := registry.Register("perm", func(context.Context, jobs.Job) error { return Permanent(errors.New("bad")) }); err != nil {
+		t.Fatalf("Register perm: %v", err)
+	}
+	metrics := observability.New(observability.Sources{})
+	w := testWorker(t, store, source, registry, 1)
+	w.cfg.Metrics = metrics
+
+	w.handleMessage(context.Background(), queue.Message{ID: "1-0", JobID: okJobID})
+	w.handleMessage(context.Background(), queue.Message{ID: "2-0", JobID: failJobID})
+	w.handleMessage(context.Background(), queue.Message{ID: "3-0", JobID: permJobID})
+
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		"relay_jobs_completed_total 1",
+		"relay_jobs_retried_total 1",
+		"relay_jobs_failed_total 1",
+		"relay_attempts_failed_total 2",
+		"relay_execution_duration_seconds_count 3",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("worker metrics missing %q", want)
+		}
+	}
+	for _, banned := range []string{"job_id=", "task_name=", "correlation_id="} {
+		if strings.Contains(body, banned) {
+			t.Errorf("worker metrics contain unbounded label %q", banned)
+		}
 	}
 }

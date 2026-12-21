@@ -10,6 +10,13 @@ info:
     All `/v1` endpoints require a project API key presented as a Bearer
     token, except admin provisioning endpoints, which require the
     server-side bootstrap token instead. Health endpoints are public.
+
+    Every response includes an `X-Request-ID`. A valid client-supplied
+    `X-Request-ID` is echoed and, for job submission, persisted as the
+    job's `correlation_id` and propagated through outbox events, Redis
+    Streams messages, and worker logs. Scheduled occurrences receive a
+    deterministic correlation ID derived from the schedule and occurrence
+    time.
   version: 1.0.0
 servers:
   - url: http://localhost:8080
@@ -20,6 +27,7 @@ tags:
   - name: Jobs
   - name: Queues
   - name: API Keys
+  - name: Schedules
   - name: Admin
   - name: Health
 paths:
@@ -62,6 +70,8 @@ paths:
         `idempotency_key`, an identical replay returns the existing job
         (200) and a conflicting reuse returns 409. Future `scheduled_at`
         values create a `scheduled` job.
+      parameters:
+        - {$ref: '#/components/parameters/RequestIDHeader'}
       requestBody:
         required: true
         content:
@@ -73,7 +83,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '409': {$ref: '#/components/responses/IdempotencyConflict'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
     get:
       tags: [Jobs]
@@ -91,7 +101,7 @@ paths:
               schema: {$ref: '#/components/schemas/ListJobsResponse'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/jobs/{id}:
     get:
@@ -102,7 +112,7 @@ paths:
         '200': {$ref: '#/components/responses/JobOK'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/jobs/{id}/cancel:
@@ -122,7 +132,7 @@ paths:
         '200': {$ref: '#/components/responses/JobOK'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '500': {$ref: '#/components/responses/InternalError'}
@@ -139,7 +149,7 @@ paths:
               schema: {$ref: '#/components/schemas/ListAttemptsResponse'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/queues/{name}:
@@ -155,7 +165,7 @@ paths:
               schema: {$ref: '#/components/schemas/QueueConfig'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
     put:
@@ -175,7 +185,7 @@ paths:
               schema: {$ref: '#/components/schemas/QueueConfig'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/auth/api-keys:
     post:
@@ -194,7 +204,7 @@ paths:
               schema: {$ref: '#/components/schemas/CreatedAPIKey'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
     get:
       tags: [API Keys]
@@ -206,7 +216,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ListAPIKeysResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/auth/api-keys/{id}/revoke:
     post:
@@ -225,7 +235,7 @@ paths:
                   revoked: {type: boolean, example: true}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/auth/api-keys/{id}/rotate:
@@ -250,9 +260,122 @@ paths:
               schema: {$ref: '#/components/schemas/CreatedAPIKey'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/schedules:
+    post:
+      tags: [Schedules]
+      summary: Create a recurring cron schedule (UTC)
+      description: |
+        Creates a project-scoped recurring job definition. Supported cron
+        syntax is robfig/cron standard 5-field syntax (minute, hour,
+        day-of-month, month, day-of-week) plus descriptors such as
+        `@hourly`, `@daily`, and `@every 15m`, evaluated in UTC only;
+        timezone prefixes (`TZ=`, `CRON_TZ=`) are rejected. The scheduler
+        materializes due occurrences as normal jobs through the
+        transactional outbox; it never executes jobs directly. Creating
+        schedules is subject to the project schedule quota, exceeding it
+        returns 429 `quota_exceeded`. Failing occurrences roll back
+        atomically and rotate behind other due schedules. Occurrence rows
+        are removed with expired generated jobs or when the schedule is
+        deleted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateScheduleRequest'}
+      responses:
+        '201': {$ref: '#/components/responses/ScheduleCreated'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    get:
+      tags: [Schedules]
+      summary: List schedules for the caller's project (newest first)
+      parameters:
+        - {$ref: '#/components/parameters/LimitQuery'}
+        - {$ref: '#/components/parameters/OffsetQuery'}
+      responses:
+        '200':
+          description: Schedules page
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ListSchedulesResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/schedules/{id}:
+    get:
+      tags: [Schedules]
+      summary: Retrieve a schedule (project-scoped; other projects get 404)
+      parameters: [{$ref: '#/components/parameters/ScheduleID'}]
+      responses:
+        '200': {$ref: '#/components/responses/ScheduleOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    put:
+      tags: [Schedules]
+      summary: Partially update a schedule
+      description: |
+        Only supplied fields are changed. A cron change recomputes
+        `next_run_at`; paused schedules keep `next_run_at` unset. Explicit
+        `payload: null` is rejected.
+      parameters: [{$ref: '#/components/parameters/ScheduleID'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateScheduleRequest'}
+      responses:
+        '200': {$ref: '#/components/responses/ScheduleOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+    delete:
+      tags: [Schedules]
+      summary: Delete a schedule and its occurrence history
+      parameters: [{$ref: '#/components/parameters/ScheduleID'}]
+      responses:
+        '204':
+          description: Schedule deleted; existing generated jobs are unaffected
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/schedules/{id}/pause:
+    post:
+      tags: [Schedules]
+      summary: Pause a schedule (idempotent)
+      parameters: [{$ref: '#/components/parameters/ScheduleID'}]
+      responses:
+        '200': {$ref: '#/components/responses/ScheduleOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalError'}
+  /v1/schedules/{id}/resume:
+    post:
+      tags: [Schedules]
+      summary: Resume a paused schedule
+      description: Sets `enabled` true and computes the next future UTC run (idempotent when already enabled).
+      parameters: [{$ref: '#/components/parameters/ScheduleID'}]
+      responses:
+        '200': {$ref: '#/components/responses/ScheduleOK'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/admin/projects:
     post:
@@ -277,7 +400,7 @@ paths:
               schema: {$ref: '#/components/schemas/Project'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '409': {$ref: '#/components/responses/ProjectExists'}
         '500': {$ref: '#/components/responses/InternalError'}
   /v1/admin/projects/{id}/api-keys:
@@ -298,7 +421,7 @@ paths:
               schema: {$ref: '#/components/schemas/CreatedAPIKey'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-        '429': {$ref: '#/components/responses/RateLimited'}
+        '429': {$ref: '#/components/responses/TooManyRequests'}
         '404': {$ref: '#/components/responses/NotFound'}
         '500': {$ref: '#/components/responses/InternalError'}
 components:
@@ -315,6 +438,17 @@ components:
       in: path
       required: true
       schema: {type: string, format: uuid}
+    ScheduleID:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    RequestIDHeader:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Optional 1-128 printable ASCII correlation ID; echoed and persisted as the job's correlation_id.
+      schema: {type: string, minLength: 1, maxLength: 128}
     APIKeyID:
       name: id
       in: path
@@ -347,6 +481,50 @@ components:
       in: query
       schema: {type: integer, minimum: 0, default: 0}
   schemas:
+    Schedule:
+      type: object
+      required: [id, project_id, cron, queue, task_name, payload, priority, max_attempts, enabled, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        project_id: {type: string, format: uuid}
+        cron: {type: string, maxLength: 128, example: "0 12 * * *"}
+        queue: {type: string, maxLength: 100}
+        task_name: {type: string, maxLength: 255}
+        payload: {}
+        priority: {type: integer, minimum: 0, maximum: 10}
+        max_attempts: {type: integer, minimum: 1, maximum: 20}
+        enabled: {type: boolean}
+        next_run_at: {type: string, format: date-time, description: Omitted while paused}
+        last_run_at: {type: string, format: date-time, description: Omitted until the first occurrence}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    CreateScheduleRequest:
+      type: object
+      required: [cron, queue, task_name, payload]
+      properties:
+        cron: {type: string, maxLength: 128, description: "UTC 5-field cron or descriptor (@hourly, @daily, @every 15m)", example: "0 12 * * *"}
+        queue: {type: string, maxLength: 100}
+        task_name: {type: string, maxLength: 255}
+        payload: {description: Any valid non-null JSON value}
+        priority: {type: integer, minimum: 0, maximum: 10, default: 0}
+        max_attempts: {type: integer, minimum: 1, maximum: 20, default: 3}
+        enabled: {type: boolean, default: true}
+    UpdateScheduleRequest:
+      type: object
+      properties:
+        cron: {type: string, maxLength: 128}
+        queue: {type: string, maxLength: 100}
+        task_name: {type: string, maxLength: 255}
+        payload: {description: Any valid non-null JSON value}
+        priority: {type: integer, minimum: 0, maximum: 10}
+        max_attempts: {type: integer, minimum: 1, maximum: 20}
+    ListSchedulesResponse:
+      type: object
+      required: [schedules, limit, offset]
+      properties:
+        schedules: {type: array, items: {$ref: '#/components/schemas/Schedule'}}
+        limit: {type: integer}
+        offset: {type: integer}
     JobStatus:
       type: string
       enum: [pending, scheduled, processing, completed, failed, dead, canceled]
@@ -363,6 +541,7 @@ components:
         idempotency_key: {type: string, maxLength: 255}
     Job:
       type: object
+      required: [id, project_id, queue, task_name, payload, status, priority, attempts, max_attempts, created_at, updated_at]
       properties:
         id: {type: string, format: uuid}
         project_id: {type: string, format: uuid}
@@ -375,50 +554,58 @@ components:
         max_attempts: {type: integer}
         scheduled_at: {type: string, format: date-time}
         idempotency_key: {type: string}
+        correlation_id:
+          type: string
+          description: Correlation ID from X-Request-ID at creation or deterministic schedule occurrence
         finished_at: {type: string, format: date-time}
         canceled_at: {type: string, format: date-time}
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
     Attempt:
       type: object
+      required: [attempt_number, status, error_message, started_at, finished_at, created_at]
       properties:
         attempt_number: {type: integer}
         status: {type: string, enum: [processing, completed, failed, canceled]}
-        error_message: {type: string, nullable: true}
+        error_message: {type: [string, "null"]}
         started_at: {type: string, format: date-time}
-        finished_at: {type: string, format: date-time, nullable: true}
+        finished_at: {type: [string, "null"], format: date-time}
         created_at: {type: string, format: date-time}
     QueueConfig:
       type: object
+      required: [name]
       properties:
         name: {type: string}
-        max_concurrency: {type: integer, nullable: true}
-        default_max_attempts: {type: integer, nullable: true}
-        retry_base_delay: {type: string, example: 200ms, nullable: true}
-        retry_max_delay: {type: string, example: 5s, nullable: true}
+        max_concurrency: {type: integer, description: Omitted when unset}
+        default_max_attempts: {type: integer, description: Omitted when unset}
+        retry_base_delay: {type: string, example: 200ms, description: Omitted when unset}
+        retry_max_delay: {type: string, example: 5s, description: Omitted when unset}
     QueueConfigUpdate:
       type: object
       properties:
-        max_concurrency: {type: integer, minimum: 1, maximum: 10000, nullable: true}
-        default_max_attempts: {type: integer, minimum: 1, maximum: 20, nullable: true}
-        retry_base_delay: {type: string, nullable: true}
-        retry_max_delay: {type: string, nullable: true}
+        name: {type: string, description: Accepted for echo-compatibility and ignored; the path queue name wins}
+        max_concurrency: {type: [integer, "null"], minimum: 1, maximum: 10000, description: Null clears the setting}
+        default_max_attempts: {type: [integer, "null"], minimum: 1, maximum: 20, description: Null clears the setting}
+        retry_base_delay: {type: [string, "null"], description: Positive duration; null clears the setting}
+        retry_max_delay: {type: [string, "null"], description: Positive duration; null clears the setting}
     Project:
       type: object
+      required: [id, name, created_at]
       properties:
         id: {type: string, format: uuid}
         name: {type: string}
         created_at: {type: string, format: date-time}
     APIKey:
       type: object
+      required: [id, project_id, name, prefix, created_at]
       properties:
         id: {type: string, format: uuid}
         project_id: {type: string, format: uuid}
         name: {type: string}
         prefix: {type: string}
-        revoked_at: {type: string, format: date-time, nullable: true}
-        expires_at: {type: string, format: date-time, nullable: true}
-        last_used_at: {type: string, format: date-time, nullable: true}
+        revoked_at: {type: string, format: date-time, description: Omitted when unset}
+        expires_at: {type: string, format: date-time, description: Omitted when unset}
+        last_used_at: {type: string, format: date-time, description: Omitted when unset}
         created_at: {type: string, format: date-time}
     CreatedAPIKey:
       allOf:
@@ -431,19 +618,22 @@ components:
       type: object
       properties:
         name: {type: string, maxLength: 100}
-        expires_at: {type: string, format: date-time, nullable: true}
+        expires_at: {type: [string, "null"], format: date-time}
     ListJobsResponse:
       type: object
+      required: [jobs, limit, offset]
       properties:
         jobs: {type: array, items: {$ref: '#/components/schemas/Job'}}
         limit: {type: integer}
         offset: {type: integer}
     ListAttemptsResponse:
       type: object
+      required: [attempts]
       properties:
         attempts: {type: array, items: {$ref: '#/components/schemas/Attempt'}}
     ListAPIKeysResponse:
       type: object
+      required: [api_keys]
       properties:
         api_keys: {type: array, items: {$ref: '#/components/schemas/APIKey'}}
     Error:
@@ -451,8 +641,18 @@ components:
       required: [error]
       properties:
         error: {type: string}
-        code: {type: string, enum: [rate_limited, quota_exceeded], description: Machine-readable code on 429 responses}
+        code: {type: string, enum: [rate_limited, quota_exceeded], description: Machine-readable code on 429 responses; quota_exceeded is not retryable}
   responses:
+    ScheduleOK:
+      description: Schedule
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Schedule'}
+    ScheduleCreated:
+      description: Schedule created
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Schedule'}
     JobOK:
       description: Job
       content:
@@ -493,24 +693,25 @@ components:
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
-    RateLimited:
-      description: Rate limit exceeded (includes X-RateLimit-* and Retry-After headers)
+    TooManyRequests:
+      description: |
+        Either the rate limit was exceeded (`code: rate_limited`, with the
+        X-RateLimit-* headers and `Retry-After`) or a project quota was
+        reached (`code: quota_exceeded`, on job, queue, schedule, or API-key
+        creation). Quota responses are not automatically retryable.
       headers:
         Retry-After:
           schema: {type: integer}
-          description: Seconds until the current window resets
+          description: Seconds until the current rate-limit window resets (rate limits only)
         X-RateLimit-Limit:
           schema: {type: integer}
+          description: Present on rate-limit responses
         X-RateLimit-Remaining:
           schema: {type: integer}
+          description: Present on rate-limit responses
         X-RateLimit-Reset:
           schema: {type: integer, format: int64}
-          description: Unix timestamp when the window resets
-      content:
-        application/json:
-          schema: {$ref: '#/components/schemas/Error'}
-    QuotaExceeded:
-      description: Project quota exceeded (active jobs, queues, or API keys)
+          description: Unix timestamp when the window resets (rate limits only)
       content:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}

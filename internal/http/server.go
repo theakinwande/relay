@@ -20,7 +20,9 @@ import (
 
 	"github.com/theakinwande/relay/internal/auth"
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
+	relayschedule "github.com/theakinwande/relay/internal/schedule"
 )
 
 const (
@@ -55,6 +57,16 @@ type keyManager interface {
 	RotateAPIKey(ctx context.Context, projectID, keyID string, expiresAt *time.Time) (auth.CreatedKey, error)
 }
 
+type scheduleStore interface {
+	Create(ctx context.Context, input relayschedule.CreateInput) (relayschedule.Schedule, error)
+	GetForProject(ctx context.Context, projectID, id string) (relayschedule.Schedule, error)
+	ListForProject(ctx context.Context, projectID string, limit, offset int) ([]relayschedule.Schedule, error)
+	UpdateForProject(ctx context.Context, projectID, id string, update relayschedule.UpdateInput) (relayschedule.Schedule, error)
+	PauseForProject(ctx context.Context, projectID, id string) (relayschedule.Schedule, error)
+	ResumeForProject(ctx context.Context, projectID, id string) (relayschedule.Schedule, error)
+	DeleteForProject(ctx context.Context, projectID, id string) error
+}
+
 type principalKey struct{}
 
 // Option configures optional Server behavior.
@@ -82,6 +94,16 @@ type rateLimiter interface {
 	AllowRateLimit(ctx context.Context, bucket string, limit int, window time.Duration) (queue.RateLimitResult, error)
 }
 
+// WithSchedules enables project-scoped recurring schedule endpoints.
+func WithSchedules(store scheduleStore) Option {
+	return func(s *Server) { s.schedules = store }
+}
+
+// WithMetrics enables Prometheus instrumentation (HTTP metrics).
+func WithMetrics(m *observability.Metrics) Option {
+	return func(s *Server) { s.metrics = m }
+}
+
 // WithRateLimiter enables fixed-window rate limiting. requests <= 0 or a
 // nil limiter disables it. Bucketing is per client IP (pre-auth) and per
 // project (post-auth); see the rate-limit middleware below.
@@ -104,7 +126,9 @@ type Server struct {
 	router            chi.Router
 	authenticator     authenticator
 	keys              keyManager
+	schedules         scheduleStore
 	bootstrapToken    string
+	metrics           *observability.Metrics
 	limiter           rateLimiter
 	rateLimitRequests int
 	rateLimitWindow   time.Duration
@@ -122,6 +146,7 @@ func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore, 
 	}
 
 	s.router.Use(requestIDMiddleware)
+	s.router.Use(s.metricsMiddleware)
 	s.router.Use(s.accessLogMiddleware)
 	s.router.Use(s.recoverMiddleware)
 
@@ -150,6 +175,13 @@ func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore, 
 			r.Get("/auth/api-keys", s.handleListAPIKeys)
 			r.Post("/auth/api-keys/{id}/revoke", s.handleRevokeAPIKey)
 			r.Post("/auth/api-keys/{id}/rotate", s.handleRotateAPIKey)
+			r.Post("/schedules", s.handleCreateSchedule)
+			r.Get("/schedules", s.handleListSchedules)
+			r.Get("/schedules/{id}", s.handleGetSchedule)
+			r.Put("/schedules/{id}", s.handleUpdateSchedule)
+			r.Post("/schedules/{id}/pause", s.handlePauseSchedule)
+			r.Post("/schedules/{id}/resume", s.handleResumeSchedule)
+			r.Delete("/schedules/{id}", s.handleDeleteSchedule)
 		})
 		r.Group(func(r chi.Router) {
 			r.Use(s.bootstrapMiddleware)
@@ -237,6 +269,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	}
 	principal, _ := principalFromContext(r.Context())
 	input.ProjectID = principal.ProjectID
+	input.CorrelationID = requestIDFromContext(r.Context())
 
 	job, created, err := s.jobs.Create(r.Context(), input)
 	if err != nil {
@@ -261,6 +294,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusCreated
 	if !created {
 		status = http.StatusOK
+	} else {
+		s.metrics.IncJobSubmitted()
 	}
 	writeJSON(w, status, job)
 }
@@ -857,6 +892,10 @@ func (s *Server) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "api key is already revoked")
 			return
 		}
+		if errors.Is(err, auth.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
+			return
+		}
 		s.logger.Error("failed to rotate api key", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
 		writeJSONError(w, http.StatusInternalServerError, "failed to rotate api key")
 		return
@@ -916,6 +955,10 @@ func (s *Server) handleAdminCreateAPIKey(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		if errors.Is(err, auth.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "project not found")
+			return
+		}
+		if errors.Is(err, auth.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
 			return
 		}
 		s.logger.Error("failed to create api key (admin)", "request_id", requestIDFromContext(r.Context()), "project_id", projectID, "error", err)
@@ -1012,4 +1055,293 @@ func writeJSONErrorWithCode(w http.ResponseWriter, status int, message, code str
 
 func writeQuotaExceeded(w http.ResponseWriter, err error) {
 	writeJSONErrorWithCode(w, http.StatusTooManyRequests, err.Error(), "quota_exceeded")
+}
+
+func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.metrics == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			s.metrics.ObserveHTTP(r.Method, rec.status, time.Since(start))
+		}()
+		next.ServeHTTP(rec, r)
+	})
+}
+
+type scheduleCreateRequest struct {
+	Cron        string          `json:"cron"`
+	Queue       string          `json:"queue"`
+	TaskName    string          `json:"task_name"`
+	Payload     json.RawMessage `json:"payload"`
+	Priority    *int            `json:"priority"`
+	MaxAttempts *int            `json:"max_attempts"`
+	Enabled     *bool           `json:"enabled"`
+}
+
+type scheduleUpdateRequest struct {
+	Cron        *string         `json:"cron"`
+	Queue       *string         `json:"queue"`
+	TaskName    *string         `json:"task_name"`
+	Payload     json.RawMessage `json:"payload"`
+	Priority    *int            `json:"priority"`
+	MaxAttempts *int            `json:"max_attempts"`
+}
+
+func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJobBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSONError(w, http.StatusBadRequest, "request body exceeds 1 MiB limit")
+			return false
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON request body")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "request body must contain a single JSON object")
+		return false
+	}
+	return true
+}
+
+func parseSchedulePagination(r *http.Request) (limit, offset int, message string) {
+	limit = defaultListLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > maxListLimit {
+			return 0, 0, "limit must be an integer between 1 and 100"
+		}
+		limit = parsed
+	}
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			return 0, 0, "offset must be a non-negative integer"
+		}
+		offset = parsed
+	}
+	return limit, offset, ""
+}
+
+func writeScheduleInputError(w http.ResponseWriter, err error) {
+	msg := strings.TrimPrefix(err.Error(), relayschedule.ErrInvalidInput.Error()+": ")
+	writeJSONError(w, http.StatusBadRequest, msg)
+}
+
+func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	var req scheduleCreateRequest
+	if !decodeStrictJSONBody(w, r, &req) {
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	created, err := s.schedules.Create(r.Context(), relayschedule.CreateInput{
+		ProjectID:   principal.ProjectID,
+		Cron:        req.Cron,
+		Queue:       req.Queue,
+		TaskName:    req.TaskName,
+		Payload:     req.Payload,
+		Priority:    req.Priority,
+		MaxAttempts: req.MaxAttempts,
+		Enabled:     req.Enabled,
+	})
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrInvalidInput) {
+			writeScheduleInputError(w, err)
+			return
+		}
+		if errors.Is(err, relayschedule.ErrQuotaExceeded) {
+			writeQuotaExceeded(w, err)
+			return
+		}
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "project not found")
+			return
+		}
+		s.logger.Error("failed to create schedule", "request_id", requestIDFromContext(r.Context()), "project_id", principal.ProjectID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to create schedule")
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	found, err := s.schedules.GetForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "schedule not found")
+			return
+		}
+		s.logger.Error("failed to get schedule", "request_id", requestIDFromContext(r.Context()), "schedule_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to retrieve schedule")
+		return
+	}
+	writeJSON(w, http.StatusOK, found)
+}
+
+func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	limit, offset, msg := parseSchedulePagination(r)
+	if msg != "" {
+		writeJSONError(w, http.StatusBadRequest, msg)
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	listed, err := s.schedules.ListForProject(r.Context(), principal.ProjectID, limit, offset)
+	if err != nil {
+		s.logger.Error("failed to list schedules", "request_id", requestIDFromContext(r.Context()), "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to list schedules")
+		return
+	}
+	if listed == nil {
+		listed = []relayschedule.Schedule{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Schedules []relayschedule.Schedule `json:"schedules"`
+		Limit     int                      `json:"limit"`
+		Offset    int                      `json:"offset"`
+	}{Schedules: listed, Limit: limit, Offset: offset})
+}
+
+func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	var req scheduleUpdateRequest
+	if !decodeStrictJSONBody(w, r, &req) {
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	var payload *json.RawMessage
+	if req.Payload != nil {
+		p := req.Payload
+		payload = &p
+	}
+	updated, err := s.schedules.UpdateForProject(r.Context(), principal.ProjectID, id, relayschedule.UpdateInput{
+		Cron:        req.Cron,
+		Queue:       req.Queue,
+		TaskName:    req.TaskName,
+		Payload:     payload,
+		Priority:    req.Priority,
+		MaxAttempts: req.MaxAttempts,
+	})
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrInvalidInput) {
+			writeScheduleInputError(w, err)
+			return
+		}
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "schedule not found")
+			return
+		}
+		s.logger.Error("failed to update schedule", "request_id", requestIDFromContext(r.Context()), "schedule_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to update schedule")
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handlePauseSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	paused, err := s.schedules.PauseForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "schedule not found")
+			return
+		}
+		s.logger.Error("failed to pause schedule", "request_id", requestIDFromContext(r.Context()), "schedule_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to pause schedule")
+		return
+	}
+	writeJSON(w, http.StatusOK, paused)
+}
+
+func (s *Server) handleResumeSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	resumed, err := s.schedules.ResumeForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "schedule not found")
+			return
+		}
+		if errors.Is(err, relayschedule.ErrInvalidInput) {
+			writeScheduleInputError(w, err)
+			return
+		}
+		s.logger.Error("failed to resume schedule", "request_id", requestIDFromContext(r.Context()), "schedule_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to resume schedule")
+		return
+	}
+	writeJSON(w, http.StatusOK, resumed)
+}
+
+func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
+	if s.schedules == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "schedule management unavailable")
+		return
+	}
+	id := chi.URLParam(r, "id")
+	if !jobs.IsValidUUID(id) {
+		writeJSONError(w, http.StatusBadRequest, "invalid schedule id")
+		return
+	}
+	principal, _ := principalFromContext(r.Context())
+	err := s.schedules.DeleteForProject(r.Context(), principal.ProjectID, id)
+	if err != nil {
+		if errors.Is(err, relayschedule.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "schedule not found")
+			return
+		}
+		s.logger.Error("failed to delete schedule", "request_id", requestIDFromContext(r.Context()), "schedule_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "failed to delete schedule")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

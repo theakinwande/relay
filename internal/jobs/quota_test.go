@@ -138,6 +138,61 @@ func TestRepositoryQuotaConcurrency(t *testing.T) {
 	}
 }
 
+func TestRepositoryQueueQuotaConcurrency(t *testing.T) {
+	pool := testPool(t)
+	authRepo := auth.NewRepository(pool)
+	repo := jobs.NewRepositoryWithQuotas(pool, jobs.Quotas{MaxActiveJobs: 100, MaxQueues: 3})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	project, err := authRepo.CreateProject(ctx, fmt.Sprintf("queue-quota-conc-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM projects WHERE id = $1", project.ID)
+	})
+
+	const workers = 15
+	var createdCount, quotaCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			_, created, err := repo.Create(ctx, jobs.CreateInput{
+				ProjectID:      project.ID,
+				Queue:          fmt.Sprintf("q-%d", n),
+				TaskName:       "t",
+				Payload:        json.RawMessage(`{"ok":true}`),
+				MaxAttempts:    1,
+				IdempotencyKey: fmt.Sprintf("qconc-%d", n),
+			})
+			switch {
+			case err == nil && created:
+				createdCount.Add(1)
+			case errors.Is(err, jobs.ErrQuotaExceeded):
+				quotaCount.Add(1)
+			default:
+				t.Errorf("concurrent queue create err = %v created=%v", err, created)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if createdCount.Load() != 3 || quotaCount.Load() != workers-3 {
+		t.Fatalf("queues created = %d quota = %d, want 3/%d", createdCount.Load(), quotaCount.Load(), workers-3)
+	}
+	var queueCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM queues WHERE project_id = $1`, project.ID).Scan(&queueCount); err != nil {
+		t.Fatalf("count queues: %v", err)
+	}
+	if queueCount != 3 {
+		t.Fatalf("queue count = %d, want 3", queueCount)
+	}
+}
+
 func TestRepositoryPerProjectQuotaColumnsOverride(t *testing.T) {
 	pool := testPool(t)
 	authRepo := auth.NewRepository(pool)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -121,6 +122,68 @@ func TestRepositoryCreateAndGetByID(t *testing.T) {
 	_, err = repo.GetByID(ctx, "00000000-0000-4000-8000-000000000099")
 	if !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("GetByID missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRepositoryPersistsCorrelationID(t *testing.T) {
+	pool := testPool(t)
+	repo := jobs.NewRepository(pool)
+	queueName := testQueueName(t)
+	cleanupQueue(t, pool, queueName)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	job, created, err := repo.Create(ctx, jobs.CreateInput{
+		Queue:         queueName,
+		TaskName:      "noop",
+		Payload:       json.RawMessage(`{"ok":true}`),
+		CorrelationID: "corr-repo-test",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !created {
+		t.Fatal("expected new job")
+	}
+	if job.CorrelationID != "corr-repo-test" {
+		t.Fatalf("created correlation_id = %q", job.CorrelationID)
+	}
+	fetched, err := repo.GetByID(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if fetched.CorrelationID != "corr-repo-test" {
+		t.Fatalf("fetched correlation_id = %q, want corr-repo-test", fetched.CorrelationID)
+	}
+
+	// A job without a correlation ID keeps the column default empty and
+	// remains readable.
+	plain, _, err := repo.Create(ctx, jobs.CreateInput{
+		Queue:    queueName,
+		TaskName: "noop",
+		Payload:  json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("create without correlation: %v", err)
+	}
+	if plain.CorrelationID != "" {
+		t.Fatalf("default correlation_id = %q, want empty", plain.CorrelationID)
+	}
+
+	// Correlation IDs are capped at 128 bytes before persistence.
+	long := strings.Repeat("x", 200)
+	truncated, _, err := repo.Create(ctx, jobs.CreateInput{
+		Queue:         queueName,
+		TaskName:      "noop",
+		Payload:       json.RawMessage(`{}`),
+		CorrelationID: long,
+	})
+	if err != nil {
+		t.Fatalf("create long correlation: %v", err)
+	}
+	if len(truncated.CorrelationID) != jobs.MaxCorrelationIDLen {
+		t.Fatalf("correlation_id length = %d, want %d", len(truncated.CorrelationID), jobs.MaxCorrelationIDLen)
 	}
 }
 

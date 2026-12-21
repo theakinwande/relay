@@ -37,6 +37,16 @@ func clearEnv(t *testing.T) {
 		"CLEANUP_INTERVAL",
 		"CLEANUP_BATCH_SIZE",
 		"RELAY_BOOTSTRAP_TOKEN",
+		"METRICS_ADDR",
+		"WORKER_METRICS_ADDR",
+		"SCHEDULER_METRICS_ADDR",
+		"SCHEDULER_POLL_INTERVAL",
+		"RATE_LIMIT_REQUESTS_PER_WINDOW",
+		"RATE_LIMIT_WINDOW",
+		"QUOTA_MAX_ACTIVE_JOBS",
+		"QUOTA_MAX_QUEUES",
+		"QUOTA_MAX_API_KEYS",
+		"QUOTA_MAX_SCHEDULES",
 	}
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
@@ -107,6 +117,39 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.OutboxPollInterval != 500*time.Millisecond {
 		t.Errorf("OutboxPollInterval = %v, want 500ms", cfg.OutboxPollInterval)
+	}
+	if cfg.MetricsAddr != "127.0.0.1:9090" || cfg.WorkerMetricsAddr != "127.0.0.1:9091" || cfg.SchedulerMetricsAddr != "127.0.0.1:9092" {
+		t.Errorf("metrics defaults = %q/%q/%q, want distinct loopback defaults", cfg.MetricsAddr, cfg.WorkerMetricsAddr, cfg.SchedulerMetricsAddr)
+	}
+	if cfg.SchedulerPollInterval != 5*time.Second {
+		t.Errorf("SchedulerPollInterval = %v, want 5s", cfg.SchedulerPollInterval)
+	}
+}
+
+func TestLoadSchedulerAndMetricsOverrides(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("METRICS_ADDR", "")
+	t.Setenv("WORKER_METRICS_ADDR", "127.0.0.1:19091")
+	t.Setenv("SCHEDULER_METRICS_ADDR", "127.0.0.1:19092")
+	t.Setenv("SCHEDULER_POLL_INTERVAL", "250ms")
+	t.Setenv("QUOTA_MAX_SCHEDULES", "5")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.QuotaMaxSchedules != 5 {
+		t.Errorf("QuotaMaxSchedules = %d, want 5", cfg.QuotaMaxSchedules)
+	}
+	if cfg.MetricsAddr != "" {
+		t.Errorf("MetricsAddr = %q, want disabled", cfg.MetricsAddr)
+	}
+	if cfg.WorkerMetricsAddr != "127.0.0.1:19091" || cfg.SchedulerMetricsAddr != "127.0.0.1:19092" {
+		t.Errorf("metrics overrides = %q/%q", cfg.WorkerMetricsAddr, cfg.SchedulerMetricsAddr)
+	}
+	if cfg.SchedulerPollInterval != 250*time.Millisecond {
+		t.Errorf("SchedulerPollInterval = %v, want 250ms", cfg.SchedulerPollInterval)
 	}
 }
 
@@ -268,6 +311,38 @@ func TestLoadValidationErrors(t *testing.T) {
 				"DATABASE_URL":            "postgres://localhost:5432/relay",
 			},
 			wantSub: "WORKER_RETRY_MAX_DELAY must be greater than or equal to WORKER_RETRY_BASE_DELAY",
+		},
+		{
+			name: "invalid scheduler poll interval",
+			env: map[string]string{
+				"SCHEDULER_POLL_INTERVAL": "0s",
+				"DATABASE_URL":            "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid SCHEDULER_POLL_INTERVAL",
+		},
+		{
+			name: "invalid metrics address",
+			env: map[string]string{
+				"METRICS_ADDR": "not-an-address",
+				"DATABASE_URL": "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid METRICS_ADDR",
+		},
+		{
+			name: "invalid worker metrics port",
+			env: map[string]string{
+				"WORKER_METRICS_ADDR": "127.0.0.1:70000",
+				"DATABASE_URL":        "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid WORKER_METRICS_ADDR",
+		},
+		{
+			name: "negative schedule quota",
+			env: map[string]string{
+				"QUOTA_MAX_SCHEDULES": "-1",
+				"DATABASE_URL":        "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid QUOTA_MAX_SCHEDULES",
 		},
 	}
 

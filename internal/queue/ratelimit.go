@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -65,4 +66,29 @@ func (c *Client) AllowRateLimit(ctx context.Context, bucket string, limit int, w
 		ResetUnix:  windowStart.Add(window).Unix(),
 		RetryAfter: retryAfter,
 	}, nil
+}
+
+// PendingCount returns the number of pending entries in the consumer group.
+func (c *Client) PendingCount(ctx context.Context) (int64, error) {
+	pending, err := c.rdb.XPending(ctx, c.stream, c.group).Result()
+	if err != nil {
+		if strings.Contains(err.Error(), "NOGROUP") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return pending.Count, nil
+}
+
+// HeartbeatCount returns the number of live worker heartbeat keys.
+func (c *Client) HeartbeatCount(ctx context.Context) (int, error) {
+	var count int
+	iter := c.rdb.Scan(ctx, 0, "relay:workers:*", 100).Iterator()
+	for iter.Next(ctx) {
+		count++
+	}
+	if err := iter.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
 }

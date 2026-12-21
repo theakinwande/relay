@@ -32,12 +32,14 @@ Export the connection string used by Goose:
 export DATABASE_URL='postgres://relay:relay_dev_password@localhost:5432/relay?sslmode=disable'
 ```
 
-Apply migrations and start the API and worker in separate terminals:
+Apply migrations and start the API, worker, and scheduler in separate
+terminals:
 
 ``` bash
 make migrate-up
 make run
 make run-worker
+make run-scheduler
 ```
 
 The worker process runs both the outbox publisher and the stream
@@ -139,7 +141,16 @@ Environment variables supplied by the process environment take precedence.
                                                   per project; 0 = unlimited
 
   `QUOTA_MAX_API_KEYS`    `0`                     Global default max active
-                                                  API keys per project; 0 = unlimited
+                                                  API keys per project; 0 = unlimited;
+                                                  per-project column overrides
+
+  `QUOTA_MAX_SCHEDULES`   `0`                     Global default max schedules
+                                                  per project; 0 = unlimited;
+                                                  a positive per-project
+                                                  `max_schedules` overrides
+                                                  the default (NULL inherits;
+                                                  zero-as-unlimited applies
+                                                  only to the global default)
 
   `RELAY_BOOTSTRAP_TOKEN` Empty                   Bootstrap secret for
                                                   admin provisioning
@@ -151,6 +162,21 @@ Environment variables supplied by the process environment take precedence.
   `OUTBOX_POLL_INTERVAL`  `500ms`                 Outbox publisher polling
                                                   interval; also promotes due
                                                   scheduled jobs and retries
+
+  `SCHEDULER_POLL_INTERVAL` `5s`                  Interval at which the
+                                                  scheduler process claims due
+                                                  schedules and creates
+                                                  occurrences/jobs/outbox events
+
+  `METRICS_ADDR`          `127.0.0.1:9090`        API Prometheus metrics
+                                                  listener (host:port); empty
+                                                  disables
+
+  `WORKER_METRICS_ADDR`   `127.0.0.1:9091`        Worker Prometheus metrics
+                                                  listener; empty disables
+
+  `SCHEDULER_METRICS_ADDR` `127.0.0.1:9092`       Scheduler Prometheus metrics
+                                                  listener; empty disables
   -----------------------------------------------------------------------
 
 Never commit `.env`. The credentials in `.env.example` and Compose are
@@ -163,8 +189,10 @@ make infra-up
 make infra-down
 make run
 make run-worker
+make run-scheduler
 make build
 make build-worker
+make build-scheduler
 make test
 make vet
 make fmt
@@ -210,18 +238,39 @@ The repository and outbox tests require PostgreSQL; the queue client test
 requires Redis; the worker integration tests require both. Apply
 migrations before running the database-backed tests.
 
-Phase 3 integration tests cover idempotent and concurrent submission,
+Integration tests cover idempotent and concurrent submission,
 scheduled/retry promotion, exponential backoff scheduling, stale lease
 and stuck-job recovery, duplicate delivery protection, dead-letter
-attempt history, and retry exhaustion. Unit tests cover retry policy
+attempt history, retry exhaustion, schedule CRUD and project isolation,
+concurrent multi-scheduler claiming with exactly one occurrence/job/outbox
+event per firing, duplicate occurrence skips, crash-safe rollback and
+retry, quota failure isolation and rotation between schedules,
+missed-interval coalescing, high-volume bounded scheduler batches,
+schedule-quota concurrency and per-project overrides, occurrence cleanup
+with expired jobs, cleanup/retention robustness under shared-database
+parallel tests, and correlation IDs through PostgreSQL, outbox, Redis
+Streams, and worker execution/logging. Unit tests cover retry policy
 calculation, permanent error propagation, Redis read interruption
-handling, and worker recovery ticks.
+handling, worker recovery ticks, cron parsing, UTC-only validation and
+timezone-prefix rejection, deterministic schedule keys, HTTP schedule
+validation, auth and quota error mapping, OpenAPI route/schema contract
+checks, SDK methods, stable request IDs and 429/quota retry behaviour,
+config defaults and validation, metrics bind failures, independent
+per-process registries, scrape gauges, and bounded-label Prometheus
+metrics.
+
+Apply migrations through 00010 (`00007` correlation ID, `00008` schedules,
+`00009` schedule attempt tracking, `00010` project schedule quota) before
+running database-backed tests. The test suite expects the database to be
+at the latest migration.
 
 ## Operational behaviour
 
--   `POST /v1/jobs` accepts optional `scheduled_at` and
-    `idempotency_key` fields. Future timestamps create `scheduled` jobs;
-    due jobs are promoted by the outbox publisher.
+-   `POST /v1/jobs` accepts optional `scheduled_at`, `idempotency_key`,
+    and `X-Request-ID` correlation ID. Future timestamps create
+    `scheduled` jobs; due jobs are promoted by the outbox publisher. A
+    valid `X-Request-ID` is echoed, persisted as `correlation_id`, and
+    propagated through outbox events, Redis messages, and worker logs.
 -   Failed attempts with remaining attempts move to `scheduled` with
     exponential backoff (`base * 2^(attempt-1)`, capped at
     `WORKER_RETRY_MAX_DELAY`). Exhausted attempts, missing handlers, and
@@ -247,13 +296,43 @@ handling, and worker recovery ticks.
     (see API docs), then use `Authorization: Bearer <api_key>` for all
     `/v1` calls. The Go SDK is `github.com/theakinwande/relay/sdk`.
 -   Rate limiting is fixed-window in Redis (per IP pre-auth, per project
-    post-auth) and fails open if Redis is unavailable. Quotas return
-    `429` with code `quota_exceeded`; idempotent replays and key rotation
-    work at quota boundaries. The SDK retries 429s only when explicitly
-    configured, and job submissions only with an idempotency key.
+    post-auth) and fails open if Redis is unavailable. Rate-limit errors
+    return `429` with code `rate_limited`, `Retry-After`, and the
+    `X-RateLimit-*` headers. Quotas (active jobs, queues, API keys,
+    schedules) return `429` with code `quota_exceeded`; idempotent
+    replays and key rotation work at quota boundaries. The Go SDK sends a
+    stable `X-Request-ID` per logical call, retries `rate_limited`
+    responses when retries are configured (honoring `Retry-After`,
+    `MaxDelay`, and context cancellation), and never retries
+    `quota_exceeded`. Job submissions are retried only with an
+    idempotency key.
 -   Background cleanup deletes only terminal jobs older than their
     retention period; it never deletes pending, scheduled, or processing
-    jobs, and retains their attempt history while the job is retained.
+    jobs, retains their attempt history while the job is retained, and
+    atomically removes `scheduled_occurrences` rows linked to deleted
+    jobs. Deleting a schedule cascades its occurrence history.
+-   `POST/GET /v1/schedules`, `GET/PUT/DELETE /v1/schedules/{id}`, and
+    `POST /v1/schedules/{id}/pause|resume` manage UTC recurring schedules.
+    Cron timezone prefixes (`TZ=`, `CRON_TZ=`) are rejected. The scheduler
+    process polls due schedules using `FOR UPDATE SKIP LOCKED` and, in one
+    transaction per schedule, atomically creates an occurrence, a normal
+    job, and a dispatch outbox event through the existing pipeline. Missed
+    intervals after downtime are coalesced (one occurrence per due
+    schedule, then advance to the next future run); quota failures roll
+    back only the affected schedule and retry on a later poll, rotating
+    behind other due schedules via `last_attempt_at`. Multiple scheduler
+    processes are safe. Schedule creation is subject to
+    `QUOTA_MAX_SCHEDULES` (0 = unlimited, per-project override).
+-   Metrics are exposed on loopback-only HTTP listeners by default:
+    `http://127.0.0.1:9090/metrics` (API), `http://127.0.0.1:9091/metrics`
+    (worker), and `http://127.0.0.1:9092/metrics` (scheduler). Set the
+    matching `*_METRICS_ADDR` to an empty value to disable a listener; a
+    bind failure fails process startup. Each process has its own registry.
+    Labels are bounded to normalized HTTP method, status class, and fixed
+    metric names; never add job IDs, project IDs, queue/task names, or
+    correlation IDs as labels. Scheduler metrics include bounded
+    `relay_scheduler_ticks_total{outcome}` (`ok`/`error`) and the
+    scrape-time `relay_scheduler_due_schedules` gauge.
 
 ## Database inspection
 
@@ -269,9 +348,18 @@ FROM queues
 ORDER BY created_at DESC;
 
 SELECT id, task_name, status, priority, attempts, max_attempts,
-       scheduled_at, idempotency_key, created_at
+       scheduled_at, idempotency_key, correlation_id, created_at
 FROM jobs
 ORDER BY created_at DESC;
+
+SELECT id, project_id, cron, queue, task_name, enabled,
+       next_run_at, last_run_at
+FROM schedules
+ORDER BY created_at DESC;
+
+SELECT schedule_id, scheduled_for, job_id, created_at
+FROM scheduled_occurrences
+ORDER BY scheduled_for DESC;
 
 SELECT *
 FROM job_attempts

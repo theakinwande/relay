@@ -16,8 +16,9 @@ const (
 )
 
 type Message struct {
-	ID    string
-	JobID string
+	ID            string
+	JobID         string
+	CorrelationID string
 }
 
 type Client struct {
@@ -46,10 +47,14 @@ func (c *Client) Ping(ctx context.Context) error {
 	return c.rdb.Ping(ctx).Err()
 }
 
-func (c *Client) PublishJob(ctx context.Context, jobID string) error {
+func (c *Client) PublishJob(ctx context.Context, jobID, correlationID string) error {
+	values := map[string]any{"job_id": jobID}
+	if correlationID != "" {
+		values["correlation_id"] = correlationID
+	}
 	err := c.rdb.XAdd(ctx, &redis.XAddArgs{
 		Stream: c.stream,
-		Values: map[string]any{"job_id": jobID},
+		Values: values,
 	}).Err()
 	if err != nil {
 		return fmt.Errorf("xadd job %s: %w", jobID, err)
@@ -148,5 +153,6 @@ func heartbeatKey(workerID string) string {
 
 func parseMessage(msg redis.XMessage) Message {
 	jobID, _ := msg.Values["job_id"].(string)
-	return Message{ID: msg.ID, JobID: jobID}
+	correlationID, _ := msg.Values["correlation_id"].(string)
+	return Message{ID: msg.ID, JobID: jobID, CorrelationID: correlationID}
 }

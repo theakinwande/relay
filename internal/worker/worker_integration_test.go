@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,10 +35,14 @@ func (s *testRedisSource) EnsureGroup(ctx context.Context) error {
 	return nil
 }
 
-func (s *testRedisSource) PublishJob(ctx context.Context, jobID string) error {
+func (s *testRedisSource) PublishJob(ctx context.Context, jobID string, correlationID ...string) error {
+	values := map[string]any{"job_id": jobID}
+	if len(correlationID) > 0 && correlationID[0] != "" {
+		values["correlation_id"] = correlationID[0]
+	}
 	return s.rdb.XAdd(ctx, &redis.XAddArgs{
 		Stream: s.stream,
-		Values: map[string]any{"job_id": jobID},
+		Values: values,
 	}).Err()
 }
 
@@ -59,7 +64,8 @@ func (s *testRedisSource) Read(ctx context.Context, consumer string, count int64
 	for _, stream := range streams {
 		for _, msg := range stream.Messages {
 			jobID, _ := msg.Values["job_id"].(string)
-			out = append(out, queue.Message{ID: msg.ID, JobID: jobID})
+			correlationID, _ := msg.Values["correlation_id"].(string)
+			out = append(out, queue.Message{ID: msg.ID, JobID: jobID, CorrelationID: correlationID})
 		}
 	}
 	return out, nil
@@ -80,7 +86,8 @@ func (s *testRedisSource) ClaimStale(ctx context.Context, consumer string, minId
 	var out []queue.Message
 	for _, msg := range msgs {
 		jobID, _ := msg.Values["job_id"].(string)
-		out = append(out, queue.Message{ID: msg.ID, JobID: jobID})
+		correlationID, _ := msg.Values["correlation_id"].(string)
+		out = append(out, queue.Message{ID: msg.ID, JobID: jobID, CorrelationID: correlationID})
 	}
 	return out, nil
 }
@@ -552,4 +559,132 @@ func TestCancellationWhileProcessing(t *testing.T) {
 	if len(attempts) != 1 || attempts[0].Status != "canceled" {
 		t.Fatalf("attempts = %+v, want one canceled", attempts)
 	}
+}
+
+func TestCorrelationIDPropagatesThroughRedisMessageAndWorker(t *testing.T) {
+	dbURL := os.Getenv("RELAY_TEST_DATABASE_URL")
+	redisAddr := os.Getenv("RELAY_TEST_REDIS_ADDR")
+	if dbURL == "" || redisAddr == "" {
+		t.Skip("RELAY_TEST_DATABASE_URL and RELAY_TEST_REDIS_ADDR must be set; skipping worker integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := database.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	rdb := redis.NewClient(&redis.Options{Addr: redisAddr})
+	t.Cleanup(func() { _ = rdb.Close() })
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Fatalf("ping redis: %v", err)
+	}
+
+	suffix := time.Now().UnixNano()
+	queueName := fmt.Sprintf("worker-corr-%d", suffix)
+	stream := fmt.Sprintf("relay:test:corr:%d", suffix)
+	group := fmt.Sprintf("relay-test-corr-group-%d", suffix)
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM jobs WHERE queue_id IN (SELECT id FROM queues WHERE name = $1)", queueName); err != nil {
+			t.Errorf("cleanup jobs for queue %s: %v", queueName, err)
+		}
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM queues WHERE name = $1", queueName); err != nil {
+			t.Errorf("cleanup queue %s: %v", queueName, err)
+		}
+		if err := rdb.Del(cleanupCtx, stream).Err(); err != nil {
+			t.Errorf("cleanup redis stream %s: %v", stream, err)
+		}
+	})
+
+	const correlationID = "req-e2e-correlation-1"
+	repo := jobs.NewRepository(pool)
+	job, created, err := repo.Create(ctx, jobs.CreateInput{
+		Queue:         queueName,
+		TaskName:      "correlated",
+		Payload:       json.RawMessage(`{"ok":true}`),
+		MaxAttempts:   1,
+		CorrelationID: correlationID,
+	})
+	if err != nil || !created {
+		t.Fatalf("create job: created=%v err=%v", created, err)
+	}
+	source := &testRedisSource{rdb: rdb, stream: stream, group: group}
+	if err := source.PublishJob(ctx, job.ID, correlationID); err != nil {
+		t.Fatalf("PublishJob: %v", err)
+	}
+
+	var handled atomic.Int32
+	observed := make(chan string, 1)
+	registry := NewRegistry()
+	if err := registry.Register("correlated", func(_ context.Context, j jobs.Job) error {
+		observed <- j.CorrelationID
+		handled.Add(1)
+		return nil
+	}); err != nil {
+		t.Fatalf("register handler: %v", err)
+	}
+
+	var logBuf safeBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	w, err := New(repo, source, registry, logger, Config{
+		ID:                fmt.Sprintf("worker-corr-%d", suffix),
+		Concurrency:       1,
+		HandlerTimeout:    time.Second,
+		VisibilityTimeout: 2 * time.Second,
+		HeartbeatInterval: 50 * time.Millisecond,
+		RecoveryInterval:  time.Hour,
+		RetryBaseDelay:    10 * time.Millisecond,
+		RetryMaxDelay:     100 * time.Millisecond,
+		ShutdownTimeout:   time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new worker: %v", err)
+	}
+	w.readBlock = 50 * time.Millisecond
+	w.recoveryEvery = time.Hour
+	w.cleanupEvery = time.Hour
+
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	errCh := make(chan error, 1)
+	go func() { errCh <- w.Run(workerCtx) }()
+
+	select {
+	case got := <-observed:
+		if got != correlationID {
+			t.Fatalf("handler correlation_id = %q, want %q", got, correlationID)
+		}
+	case <-time.After(10 * time.Second):
+		cancelWorker()
+		t.Fatal("timed out waiting for correlated job execution")
+	}
+	cancelWorker()
+	if err := <-errCh; err != nil {
+		t.Fatalf("worker Run: %v", err)
+	}
+	if handled.Load() != 1 {
+		t.Fatalf("handler executions = %d, want 1", handled.Load())
+	}
+	if !strings.Contains(logBuf.String(), `"correlation_id":"`+correlationID+`"`) {
+		t.Fatalf("worker logs missing correlation_id %q: %s", correlationID, logBuf.String())
+	}
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

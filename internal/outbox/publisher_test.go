@@ -18,18 +18,24 @@ import (
 	"github.com/theakinwande/relay/internal/database"
 	"github.com/theakinwande/relay/internal/jobs"
 	"github.com/theakinwande/relay/internal/outbox"
+	"github.com/theakinwande/relay/internal/testutil"
 )
 
 type fakePublisher struct {
-	ids []string
-	err error
+	ids          []string
+	correlations map[string]string
+	err          error
 }
 
-func (f *fakePublisher) PublishJob(_ context.Context, jobID string) error {
+func (f *fakePublisher) PublishJob(_ context.Context, jobID, correlationID string) error {
 	if f.err != nil {
 		return f.err
 	}
 	f.ids = append(f.ids, jobID)
+	if f.correlations == nil {
+		f.correlations = make(map[string]string)
+	}
+	f.correlations[jobID] = correlationID
 	return nil
 }
 
@@ -47,6 +53,7 @@ func TestPublisherPublishesOutboxEvents(t *testing.T) {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	testutil.LockOutboxPublishing(t, ctx, pool)
 
 	queueName := fmt.Sprintf("outbox-test-%d", time.Now().UnixNano())
 	t.Cleanup(func() {
@@ -62,10 +69,11 @@ func TestPublisherPublishesOutboxEvents(t *testing.T) {
 
 	repo := jobs.NewRepository(pool)
 	job, created, err := repo.Create(ctx, jobs.CreateInput{
-		Queue:       queueName,
-		TaskName:    "noop",
-		Payload:     json.RawMessage(`{"ok":true}`),
-		MaxAttempts: 1,
+		Queue:         queueName,
+		TaskName:      "noop",
+		Payload:       json.RawMessage(`{"ok":true}`),
+		MaxAttempts:   1,
+		CorrelationID: "corr-outbox-test",
 	})
 	if err != nil {
 		t.Fatalf("create job: %v", err)
@@ -84,11 +92,14 @@ func TestPublisherPublishesOutboxEvents(t *testing.T) {
 	assertUnpublished(t, ctx, pool, job.ID, 1)
 
 	fake.err = nil
-	drainOutbox(t, ctx, publisher)
+	testutil.DrainOutbox(t, ctx, publisher)
 
 	assertUnpublished(t, ctx, pool, job.ID, 0)
 	if !slices.Contains(fake.ids, job.ID) {
 		t.Fatalf("published job IDs %v do not include %s", fake.ids, job.ID)
+	}
+	if got := fake.correlations[job.ID]; got != "corr-outbox-test" {
+		t.Fatalf("published correlation id = %q, want corr-outbox-test", got)
 	}
 
 	fake.ids = nil
@@ -115,6 +126,7 @@ func TestPublisherPromotesDueScheduledJobs(t *testing.T) {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	testutil.LockOutboxPublishing(t, ctx, pool)
 
 	queueName := fmt.Sprintf("outbox-scheduled-test-%d", time.Now().UnixNano())
 	t.Cleanup(func() {
@@ -188,18 +200,70 @@ func TestPublisherPromotesDueScheduledJobs(t *testing.T) {
 	}
 }
 
-func drainOutbox(t *testing.T, ctx context.Context, publisher *outbox.Publisher) {
-	t.Helper()
-	for i := 0; i < 20; i++ {
-		published, err := publisher.PublishBatch(ctx)
-		if err != nil {
-			t.Fatalf("publish batch: %v", err)
-		}
-		if published == 0 {
-			return
-		}
+func TestPublisherDoesNotBlockOnLockedPendingJob(t *testing.T) {
+	dbURL := os.Getenv("RELAY_TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("RELAY_TEST_DATABASE_URL not set; skipping PostgreSQL integration test")
 	}
-	t.Fatal("outbox did not drain within 20 batches")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool, err := database.Open(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("open database: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	testutil.LockOutboxPublishing(t, ctx, pool)
+
+	queueName := fmt.Sprintf("outbox-locked-test-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM jobs WHERE queue_id IN (SELECT id FROM queues WHERE name = $1)", queueName); err != nil {
+			t.Errorf("cleanup jobs: %v", err)
+		}
+		if _, err := pool.Exec(cleanupCtx, "DELETE FROM queues WHERE name = $1", queueName); err != nil {
+			t.Errorf("cleanup queue: %v", err)
+		}
+	})
+
+	repo := jobs.NewRepository(pool)
+	job, _, err := repo.Create(ctx, jobs.CreateInput{
+		Queue: queueName, TaskName: "noop", Payload: json.RawMessage(`{"ok":true}`), MaxAttempts: 1,
+	})
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	// Simulate a concurrent transaction (for example cancellation) holding
+	// the job row while the publisher holds outbox row locks.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin lock transaction: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT id FROM jobs WHERE id = $1 FOR UPDATE`, job.ID); err != nil {
+		t.Fatalf("lock job: %v", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	fake := &fakePublisher{}
+	publisher := outbox.NewPublisher(pool, fake, logger, time.Millisecond)
+	publishCtx, publishCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer publishCancel()
+	if _, err := publisher.PublishBatch(publishCtx); err != nil {
+		t.Fatalf("PublishBatch blocked or failed on locked job: %v", err)
+	}
+	if !slices.Contains(fake.ids, job.ID) {
+		t.Fatalf("published IDs %v do not include %s", fake.ids, job.ID)
+	}
+	assertUnpublished(t, ctx, pool, job.ID, 0)
+	var dispatchedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT dispatched_at FROM jobs WHERE id = $1`, job.ID).Scan(&dispatchedAt); err != nil {
+		t.Fatalf("load dispatched_at: %v", err)
+	}
+	if dispatchedAt != nil {
+		t.Fatalf("dispatched_at = %v, want unchanged while job row was locked", dispatchedAt)
+	}
 }
 
 func assertUnpublished(t *testing.T, ctx context.Context, pool *pgxpool.Pool, jobID string, want int) {
@@ -227,6 +291,7 @@ func TestPublisherReconcilesStrandedPendingJobs(t *testing.T) {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(pool.Close)
+	testutil.LockOutboxPublishing(t, ctx, pool)
 
 	queueName := fmt.Sprintf("outbox-reconcile-test-%d", time.Now().UnixNano())
 	t.Cleanup(func() {

@@ -68,13 +68,16 @@ and durable API.
 
 **Goal:** support recurring work and operational visibility.
 
--   [ ] Scheduler process
--   [ ] Cron-based recurring jobs
--   [ ] Duplicate-safe scheduled occurrences
--   [ ] Prometheus metrics
--   [ ] Structured logs and correlation IDs
--   [ ] Execution latency and throughput metrics
--   [ ] Queue depth and worker health metrics
+-   [x] Scheduler process
+-   [x] Cron-based recurring jobs (UTC-only)
+-   [x] Duplicate-safe scheduled occurrences
+-   [x] Failure rotation and atomic rollback for failing schedule ticks
+-   [x] Project schedule quotas
+-   [x] Occurrence cleanup with expired job retention
+-   [x] Prometheus metrics
+-   [x] Structured logs and correlation IDs
+-   [x] Execution latency and throughput metrics
+-   [x] Queue depth and worker health metrics
 
 ## Phase 6 --- Dashboard and deployment
 

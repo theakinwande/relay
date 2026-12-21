@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,7 +16,9 @@ import (
 	"github.com/theakinwande/relay/internal/database"
 	relayhttp "github.com/theakinwande/relay/internal/http"
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
+	"github.com/theakinwande/relay/internal/schedule"
 )
 
 func main() {
@@ -47,12 +50,33 @@ func run(logger *slog.Logger) error {
 
 	repo := jobs.NewRepositoryWithQuotas(pool, jobs.Quotas{MaxActiveJobs: cfg.QuotaMaxActiveJobs, MaxQueues: cfg.QuotaMaxQueues})
 	authRepo := auth.NewRepositoryWithQuotas(pool, cfg.QuotaMaxAPIKeys)
+	scheduleRepo := schedule.NewRepositoryWithQuotas(pool, repo, schedule.Quotas{MaxSchedules: cfg.QuotaMaxSchedules})
 	limiter := queue.NewClient(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
 	defer func() { _ = limiter.Close() }()
+
+	sources := observability.DBSources(pool)
+	sources.Logger = logger
+	sources.RedisPending = limiter.PendingCount
+	sources.WorkerHeartbeats = limiter.HeartbeatCount
+	metrics := observability.New(sources)
+	if cfg.MetricsAddr != "" {
+		metricsSrv, err := observability.StartServer(cfg.MetricsAddr, metrics, logger)
+		if err != nil {
+			return fmt.Errorf("start metrics server: %w", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = metricsSrv.Shutdown(shutdownCtx)
+		}()
+	}
+
 	handler := relayhttp.NewServer(logger, pool, repo,
 		relayhttp.WithAuth(authRepo, cfg.BootstrapToken),
 		relayhttp.WithKeyManager(authRepo),
+		relayhttp.WithSchedules(scheduleRepo),
 		relayhttp.WithRateLimiter(limiter, cfg.RateLimitRequests, cfg.RateLimitWindow),
+		relayhttp.WithMetrics(metrics),
 	)
 
 	srv := &http.Server{

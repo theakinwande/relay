@@ -13,6 +13,8 @@ package relayclient
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +53,7 @@ type Job struct {
 	MaxAttempts    int             `json:"max_attempts"`
 	ScheduledAt    *time.Time      `json:"scheduled_at,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	CorrelationID  string          `json:"correlation_id,omitempty"`
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 	CanceledAt     *time.Time      `json:"canceled_at,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
@@ -119,6 +122,53 @@ type ListJobsResponse struct {
 	Jobs   []Job `json:"jobs"`
 	Limit  int   `json:"limit"`
 	Offset int   `json:"offset"`
+}
+
+// Schedule is a recurring cron-based job definition evaluated in UTC.
+type Schedule struct {
+	ID          string          `json:"id"`
+	ProjectID   string          `json:"project_id"`
+	Cron        string          `json:"cron"`
+	Queue       string          `json:"queue"`
+	TaskName    string          `json:"task_name"`
+	Payload     json.RawMessage `json:"payload"`
+	Priority    int             `json:"priority"`
+	MaxAttempts int             `json:"max_attempts"`
+	Enabled     bool            `json:"enabled"`
+	NextRunAt   *time.Time      `json:"next_run_at,omitempty"`
+	LastRunAt   *time.Time      `json:"last_run_at,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+type CreateScheduleRequest struct {
+	Cron        string          `json:"cron"`
+	Queue       string          `json:"queue"`
+	TaskName    string          `json:"task_name"`
+	Payload     json.RawMessage `json:"payload"`
+	Priority    *int            `json:"priority,omitempty"`
+	MaxAttempts *int            `json:"max_attempts,omitempty"`
+	Enabled     *bool           `json:"enabled,omitempty"`
+}
+
+type UpdateScheduleRequest struct {
+	Cron        *string          `json:"cron,omitempty"`
+	Queue       *string          `json:"queue,omitempty"`
+	TaskName    *string          `json:"task_name,omitempty"`
+	Payload     *json.RawMessage `json:"payload,omitempty"`
+	Priority    *int             `json:"priority,omitempty"`
+	MaxAttempts *int             `json:"max_attempts,omitempty"`
+}
+
+type ListSchedulesOptions struct {
+	Limit  int
+	Offset int
+}
+
+type ListSchedulesResponse struct {
+	Schedules []Schedule `json:"schedules"`
+	Limit     int        `json:"limit"`
+	Offset    int        `json:"offset"`
 }
 
 // Error is returned for non-2xx API responses.
@@ -277,9 +327,67 @@ func (c *Client) UpdateQueue(ctx context.Context, name string, cfg QueueConfig) 
 	return out, err
 }
 
-// doRetryable executes the request, retrying HTTP 429 responses only when
-// retryable is true, a RetryPolicy is configured, and attempts remain.
-// Waits honor Retry-After, capped by the policy MaxDelay when set.
+func (c *Client) CreateSchedule(ctx context.Context, req CreateScheduleRequest) (Schedule, error) {
+	var out Schedule
+	_, err := c.doRetryable(ctx, http.MethodPost, "/v1/schedules", req, &out, true)
+	return out, err
+}
+
+func (c *Client) GetSchedule(ctx context.Context, id string) (Schedule, error) {
+	var out Schedule
+	_, err := c.doRetryable(ctx, http.MethodGet, "/v1/schedules/"+url.PathEscape(id), nil, &out, true)
+	return out, err
+}
+
+func (c *Client) ListSchedules(ctx context.Context, opts ListSchedulesOptions) (ListSchedulesResponse, error) {
+	query := url.Values{}
+	if opts.Limit != 0 {
+		query.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Offset != 0 {
+		query.Set("offset", strconv.Itoa(opts.Offset))
+	}
+	path := "/v1/schedules"
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out ListSchedulesResponse
+	_, err := c.doRetryable(ctx, http.MethodGet, path, nil, &out, true)
+	return out, err
+}
+
+func (c *Client) UpdateSchedule(ctx context.Context, id string, req UpdateScheduleRequest) (Schedule, error) {
+	var out Schedule
+	_, err := c.doRetryable(ctx, http.MethodPut, "/v1/schedules/"+url.PathEscape(id), req, &out, true)
+	return out, err
+}
+
+func (c *Client) PauseSchedule(ctx context.Context, id string) (Schedule, error) {
+	var out Schedule
+	_, err := c.doRetryable(ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(id)+"/pause", nil, &out, true)
+	return out, err
+}
+
+func (c *Client) ResumeSchedule(ctx context.Context, id string) (Schedule, error) {
+	var out Schedule
+	_, err := c.doRetryable(ctx, http.MethodPost, "/v1/schedules/"+url.PathEscape(id)+"/resume", nil, &out, true)
+	return out, err
+}
+
+func (c *Client) DeleteSchedule(ctx context.Context, id string) error {
+	_, err := c.doRetryable(ctx, http.MethodDelete, "/v1/schedules/"+url.PathEscape(id), nil, nil, true)
+	return err
+}
+
+// doRetryable executes the request, retrying rate-limited HTTP 429 responses
+// only when retryable is true, a RetryPolicy is configured, and attempts
+// remain. Quota-exceeded responses are never retried because waiting for a
+// project's resources to drain is not something an automatic retry can fix.
+// Waits honor Retry-After, capped by the policy MaxDelay when set, and abort
+// promptly when the context is canceled.
+//
+// Every logical call sends an X-Request-ID header (stable across retries so
+// server logs and responses can be correlated with one client operation).
 func (c *Client) doRetryable(ctx context.Context, method, path string, body any, target any, retryable bool) (int, error) {
 	var bodyBytes []byte
 	if body != nil {
@@ -289,14 +397,16 @@ func (c *Client) doRetryable(ctx context.Context, method, path string, body any,
 		}
 		bodyBytes = data
 	}
+	requestID := newRequestID()
 	attempt := 0
 	for {
-		status, err := c.doOnce(ctx, method, path, bodyBytes, target)
+		status, err := c.doOnce(ctx, method, path, bodyBytes, target, requestID)
 		if err == nil {
 			return status, nil
 		}
 		var apiErr *Error
-		if !retryable || c.retry == nil || c.retry.MaxRetries <= 0 || attempt >= c.retry.MaxRetries || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+		if !retryable || c.retry == nil || c.retry.MaxRetries <= 0 || attempt >= c.retry.MaxRetries ||
+			!errors.As(err, &apiErr) || !shouldRetryAPIError(apiErr) {
 			return status, err
 		}
 		attempt++
@@ -321,6 +431,25 @@ func (c *Client) doRetryable(ctx context.Context, method, path string, body any,
 	}
 }
 
+// shouldRetryAPIError reports whether an API error is a retryable rate-limit
+// response. HTTP 429 is shared with project quota errors, which must not be
+// retried automatically.
+func shouldRetryAPIError(err *Error) bool {
+	if err == nil || err.StatusCode != http.StatusTooManyRequests {
+		return false
+	}
+	if err.Code == "quota_exceeded" {
+		return false
+	}
+	return err.Code == "rate_limited" || err.Code == ""
+}
+
+func newRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func parseRetryAfter(header string) time.Duration {
 	header = strings.TrimSpace(header)
 	if header == "" {
@@ -342,7 +471,7 @@ func parseRetryAfter(header string) time.Duration {
 	return 0
 }
 
-func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []byte, target any) (int, error) {
+func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []byte, target any, requestID string) (int, error) {
 	var reader io.Reader
 	if bodyBytes != nil {
 		reader = bytes.NewReader(bodyBytes)
@@ -353,6 +482,9 @@ func (c *Client) doOnce(ctx context.Context, method, path string, bodyBytes []by
 	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Accept", "application/json")
+	if requestID != "" {
+		req.Header.Set("X-Request-ID", requestID)
+	}
 	if bodyBytes != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

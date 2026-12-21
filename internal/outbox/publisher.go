@@ -17,7 +17,7 @@ const (
 )
 
 type jobPublisher interface {
-	PublishJob(ctx context.Context, jobID string) error
+	PublishJob(ctx context.Context, jobID, correlationID string) error
 }
 
 const defaultReconcileStaleAfter = 5 * time.Minute
@@ -156,7 +156,7 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 		if payload.JobID == "" {
 			return 0, fmt.Errorf("outbox event %d is missing job_id", e.id)
 		}
-		if err := p.queue.PublishJob(ctx, payload.JobID); err != nil {
+		if err := p.queue.PublishJob(ctx, payload.JobID, payload.CorrelationID); err != nil {
 			return 0, err
 		}
 		ids = append(ids, e.id)
@@ -174,8 +174,18 @@ func (p *Publisher) PublishBatch(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("mark outbox events published: %w", err)
 	}
 	if len(jobIDs) > 0 {
+		// Never wait on jobs locked by a concurrent cancellation or state
+		// transition while holding outbox row locks: lock order is otherwise
+		// reversed relative to job->outbox transactions such as Cancel.
 		if _, err := tx.Exec(ctx, `
-			UPDATE jobs SET dispatched_at = NOW() WHERE id = ANY($1) AND status = 'pending'
+			WITH lockable AS (
+				SELECT id FROM jobs
+				WHERE id = ANY($1) AND status = 'pending'
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE jobs j SET dispatched_at = NOW()
+			FROM lockable l
+			WHERE j.id = l.id
 		`, jobIDs); err != nil {
 			return 0, fmt.Errorf("record job dispatch: %w", err)
 		}

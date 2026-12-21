@@ -49,7 +49,9 @@ var (
 
 const jobSelectColumns = `
 	j.id, j.project_id, q.name, j.task_name, j.payload, j.status, j.priority, j.attempts, j.max_attempts,
-	j.scheduled_at, j.idempotency_key, j.finished_at, j.canceled_at, j.created_at, j.updated_at`
+	j.scheduled_at, j.idempotency_key, j.correlation_id, j.finished_at, j.canceled_at, j.created_at, j.updated_at`
+
+const MaxCorrelationIDLen = 128
 
 const selectJobByIDQuery = `
 	SELECT ` + jobSelectColumns + `
@@ -69,6 +71,7 @@ func scanJob(row pgx.Row) (Job, error) {
 	var status string
 	var scheduledAt pgtype.Timestamptz
 	var idempotencyKey pgtype.Text
+	var correlationID pgtype.Text
 	var finishedAt pgtype.Timestamptz
 	var canceledAt pgtype.Timestamptz
 	err := row.Scan(
@@ -83,6 +86,7 @@ func scanJob(row pgx.Row) (Job, error) {
 		&job.MaxAttempts,
 		&scheduledAt,
 		&idempotencyKey,
+		&correlationID,
 		&finishedAt,
 		&canceledAt,
 		&job.CreatedAt,
@@ -98,6 +102,9 @@ func scanJob(row pgx.Row) (Job, error) {
 	}
 	if idempotencyKey.Valid {
 		job.IdempotencyKey = idempotencyKey.String
+	}
+	if correlationID.Valid {
+		job.CorrelationID = correlationID.String
 	}
 	if finishedAt.Valid {
 		t := finishedAt.Time.UTC()
@@ -144,17 +151,9 @@ func (r *Repository) lockProjectQuotas(ctx context.Context, tx pgx.Tx, projectID
 	return maxActiveJobs, maxQueues, nil
 }
 
-func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, error) {
-	status := StatusPending
-	var scheduledAt *time.Time
-	if input.ScheduledAt != nil {
-		t := input.ScheduledAt.UTC()
-		if t.After(time.Now().UTC()) {
-			status = StatusScheduled
-			scheduledAt = &t
-		}
-	}
+var errIdempotencyInsertRace = errors.New("idempotency insert race")
 
+func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Job{}, false, fmt.Errorf("begin transaction: %w", err)
@@ -162,6 +161,53 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, 
 	defer func() {
 		_ = tx.Rollback(ctx)
 	}()
+
+	job, created, err := r.createJobTx(ctx, tx, &input)
+	if err != nil {
+		if errors.Is(err, errIdempotencyInsertRace) {
+			_ = tx.Rollback(ctx)
+			_, scheduledAt := jobCreateStatus(input, time.Now().UTC())
+			existing, same, findErr := findIdempotentJob(ctx, r.pool, input, scheduledAt)
+			if findErr != nil {
+				return Job{}, false, fmt.Errorf("load existing idempotent job: %w", findErr)
+			}
+			if !same {
+				return Job{}, false, ErrIdempotencyConflict
+			}
+			return existing, false, nil
+		}
+		return Job{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Job{}, false, fmt.Errorf("commit transaction: %w", err)
+	}
+	return job, created, nil
+}
+
+// CreateInTx creates a job (plus its dispatch outbox event when pending)
+// inside a caller-managed transaction. Quota locking, queue creation, and
+// idempotency checks follow the same rules as Create. The caller owns
+// commit/rollback and must pass a unique, deterministic idempotency key
+// when it needs duplicate-safe creation across retries.
+func (r *Repository) CreateInTx(ctx context.Context, tx pgx.Tx, input CreateInput) (Job, bool, error) {
+	return r.createJobTx(ctx, tx, &input)
+}
+
+func jobCreateStatus(input CreateInput, now time.Time) (Status, *time.Time) {
+	status := StatusPending
+	var scheduledAt *time.Time
+	if input.ScheduledAt != nil {
+		t := input.ScheduledAt.UTC()
+		if t.After(now) {
+			status = StatusScheduled
+			scheduledAt = &t
+		}
+	}
+	return status, scheduledAt
+}
+
+func (r *Repository) createJobTx(ctx context.Context, tx pgx.Tx, input *CreateInput) (Job, bool, error) {
+	status, scheduledAt := jobCreateStatus(*input, time.Now().UTC())
 
 	if input.ProjectID == "" {
 		var pid string
@@ -196,7 +242,7 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, 
 	// Idempotent replays return the existing job even at quota: check
 	// before any quota accounting for a new job.
 	if input.IdempotencyKey != "" {
-		existing, same, err := findIdempotentJob(ctx, tx, input, scheduledAt)
+		existing, same, err := findIdempotentJob(ctx, tx, *input, scheduledAt)
 		if err == nil {
 			if !same {
 				return Job{}, false, ErrIdempotencyConflict
@@ -241,11 +287,16 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, 
 		keyArg = pgtype.Text{String: input.IdempotencyKey, Valid: true}
 	}
 
+	correlationID := input.CorrelationID
+	if len(correlationID) > MaxCorrelationIDLen {
+		correlationID = correlationID[:MaxCorrelationIDLen]
+	}
+
 	const insertJobQuery = `
 		WITH inserted AS (
-			INSERT INTO jobs (project_id, queue_id, task_name, payload, status, priority, attempts, max_attempts, scheduled_at, idempotency_key)
-			VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9)
-			RETURNING id, project_id, queue_id, task_name, payload, status, priority, attempts, max_attempts, scheduled_at, idempotency_key, finished_at, canceled_at, created_at, updated_at
+			INSERT INTO jobs (project_id, queue_id, task_name, payload, status, priority, attempts, max_attempts, scheduled_at, idempotency_key, correlation_id)
+			VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9, $10)
+			RETURNING id, project_id, queue_id, task_name, payload, status, priority, attempts, max_attempts, scheduled_at, idempotency_key, correlation_id, finished_at, canceled_at, created_at, updated_at
 		)
 		SELECT ` + jobSelectColumns + `
 		FROM inserted j
@@ -264,18 +315,11 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, 
 		input.MaxAttempts,
 		scheduledArg,
 		keyArg,
+		correlationID,
 	))
 	if err != nil {
 		if input.IdempotencyKey != "" && isIdempotencyViolation(err) {
-			_ = tx.Rollback(ctx)
-			existing, same, findErr := findIdempotentJob(ctx, r.pool, input, scheduledAt)
-			if findErr != nil {
-				return Job{}, false, fmt.Errorf("load existing idempotent job: %w", findErr)
-			}
-			if !same {
-				return Job{}, false, ErrIdempotencyConflict
-			}
-			return existing, false, nil
+			return Job{}, false, errIdempotencyInsertRace
 		}
 		return Job{}, false, fmt.Errorf("insert job: %w", err)
 	}
@@ -286,9 +330,6 @@ func (r *Repository) Create(ctx context.Context, input CreateInput) (Job, bool, 
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return Job{}, false, fmt.Errorf("commit transaction: %w", err)
-	}
 	return job, true, nil
 }
 
@@ -328,7 +369,7 @@ func findIdempotentJob(ctx context.Context, q rowQuerier, input CreateInput, sch
 
 func isIdempotencyViolation(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "idx_jobs_idempotency_key"
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "idx_jobs_project_idempotency_key"
 }
 
 func (r *Repository) GetByID(ctx context.Context, id string) (Job, error) {
@@ -1060,40 +1101,80 @@ func (p RetentionPolicy) Enabled() bool {
 }
 
 // CleanupExpiredJobs deletes terminal jobs older than their retention
-// period. Never deletes pending, scheduled or processing jobs, and skips
-// rows locked by concurrent transactions.
+// period, together with any scheduled_occurrences rows linked to those jobs.
+// Never deletes pending, scheduled or processing jobs, and skips rows locked
+// by concurrent transactions. Occurrence cleanup is atomic with job cleanup so
+// history does not grow forever after jobs are purged.
 func (r *Repository) CleanupExpiredJobs(ctx context.Context, policy RetentionPolicy, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	deleted, err := r.pool.Exec(ctx, `
-		WITH eligible AS (
-			SELECT j.id
-			FROM jobs j
-			WHERE j.finished_at IS NOT NULL
-			  AND (
-				(j.status = 'completed' AND $1 > 0 AND j.finished_at <= NOW() - ($1::bigint * INTERVAL '1 millisecond')) OR
-				(j.status = 'failed' AND $2 > 0 AND j.finished_at <= NOW() - ($2::bigint * INTERVAL '1 millisecond')) OR
-				(j.status = 'dead' AND $3 > 0 AND j.finished_at <= NOW() - ($3::bigint * INTERVAL '1 millisecond')) OR
-				(j.status = 'canceled' AND $4 > 0 AND j.finished_at <= NOW() - ($4::bigint * INTERVAL '1 millisecond'))
-			  )
-			  AND NOT EXISTS (
-				SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'processing'
-			  )
-			ORDER BY j.finished_at
-			LIMIT $5
-			FOR UPDATE SKIP LOCKED
-		)
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin cleanup expired jobs transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT j.id
+		FROM jobs j
+		WHERE j.finished_at IS NOT NULL
+		  AND (
+			(j.status = 'completed' AND $1 > 0 AND j.finished_at <= NOW() - ($1::bigint * INTERVAL '1 millisecond')) OR
+			(j.status = 'failed' AND $2 > 0 AND j.finished_at <= NOW() - ($2::bigint * INTERVAL '1 millisecond')) OR
+			(j.status = 'dead' AND $3 > 0 AND j.finished_at <= NOW() - ($3::bigint * INTERVAL '1 millisecond')) OR
+			(j.status = 'canceled' AND $4 > 0 AND j.finished_at <= NOW() - ($4::bigint * INTERVAL '1 millisecond'))
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'processing'
+		  )
+		ORDER BY j.finished_at
+		LIMIT $5
+		FOR UPDATE SKIP LOCKED
+	`, policy.Completed.Milliseconds(), policy.Failed.Milliseconds(), policy.Dead.Milliseconds(), policy.Canceled.Milliseconds(), limit)
+	if err != nil {
+		return 0, fmt.Errorf("select expired jobs: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan expired job: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate expired jobs: %w", err)
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, fmt.Errorf("commit cleanup expired jobs transaction: %w", err)
+		}
+		return 0, nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM scheduled_occurrences
+		WHERE job_id = ANY($1::uuid[])
+	`, ids); err != nil {
+		return 0, fmt.Errorf("delete expired job occurrences: %w", err)
+	}
+	deleted, err := tx.Exec(ctx, `
 		DELETE FROM jobs j
-		USING eligible
-		WHERE j.id = eligible.id
+		WHERE j.id = ANY($1::uuid[])
 		  AND j.status IN ('completed', 'failed', 'dead', 'canceled')
 		  AND NOT EXISTS (
 			SELECT 1 FROM job_attempts a WHERE a.job_id = j.id AND a.status = 'processing'
 		  )
-	`, policy.Completed.Milliseconds(), policy.Failed.Milliseconds(), policy.Dead.Milliseconds(), policy.Canceled.Milliseconds(), limit)
+	`, ids)
 	if err != nil {
-		return 0, fmt.Errorf("cleanup expired jobs: %w", err)
+		return 0, fmt.Errorf("delete expired jobs: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit cleanup expired jobs transaction: %w", err)
 	}
 	return int(deleted.RowsAffected()), nil
 }

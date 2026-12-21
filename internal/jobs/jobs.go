@@ -70,6 +70,7 @@ type Job struct {
 	MaxAttempts    int             `json:"max_attempts"`
 	ScheduledAt    *time.Time      `json:"scheduled_at,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	CorrelationID  string          `json:"correlation_id,omitempty"`
 	FinishedAt     *time.Time      `json:"finished_at,omitempty"`
 	CanceledAt     *time.Time      `json:"canceled_at,omitempty"`
 	CreatedAt      time.Time       `json:"created_at"`
@@ -97,6 +98,7 @@ type CreateInput struct {
 	MaxAttempts    int
 	ScheduledAt    *time.Time
 	IdempotencyKey string
+	CorrelationID  string
 }
 
 func NormalizeQueueName(raw string) (string, error) {

@@ -52,7 +52,7 @@ func TestRedisStreamsClient(t *testing.T) {
 
 	jobIDs := []string{"job-1", "job-2"}
 	for _, id := range jobIDs {
-		if err := client.PublishJob(ctx, id); err != nil {
+		if err := client.PublishJob(ctx, id, "corr-"+id); err != nil {
 			t.Fatalf("PublishJob %s: %v", id, err)
 		}
 	}
@@ -67,6 +67,19 @@ func TestRedisStreamsClient(t *testing.T) {
 	got := []string{messages[0].JobID, messages[1].JobID}
 	if !slices.Equal(got, jobIDs) {
 		t.Fatalf("Read job IDs = %v, want %v", got, jobIDs)
+	}
+	for _, msg := range messages {
+		if msg.CorrelationID != "corr-"+msg.JobID {
+			t.Fatalf("message %s correlation = %q, want corr-%s", msg.ID, msg.CorrelationID, msg.JobID)
+		}
+	}
+
+	pendingBeforeAck, err := client.PendingCount(ctx)
+	if err != nil {
+		t.Fatalf("PendingCount: %v", err)
+	}
+	if pendingBeforeAck != 2 {
+		t.Fatalf("PendingCount before ack = %d, want 2", pendingBeforeAck)
 	}
 
 	none, err := client.ClaimStale(ctx, "consumer-2", time.Hour, 10)
@@ -90,6 +103,13 @@ func TestRedisStreamsClient(t *testing.T) {
 		if err := client.Ack(ctx, msg.ID); err != nil {
 			t.Fatalf("Ack %s: %v", msg.ID, err)
 		}
+	}
+	pendingAfterAck, err := client.PendingCount(ctx)
+	if err != nil {
+		t.Fatalf("PendingCount after ack: %v", err)
+	}
+	if pendingAfterAck != 0 {
+		t.Fatalf("PendingCount after ack = %d, want 0", pendingAfterAck)
 	}
 	pending, err := rdb.XPending(ctx, stream, group).Result()
 	if err != nil {
@@ -119,11 +139,17 @@ func TestRedisStreamsClient(t *testing.T) {
 	if got, err := rdb.Get(ctx, heartbeatKey(workerID)).Result(); err != nil || got != `{"worker_id":"test"}` {
 		t.Fatalf("heartbeat value = %q, err = %v", got, err)
 	}
+	if count, err := client.HeartbeatCount(ctx); err != nil || count < 1 {
+		t.Fatalf("HeartbeatCount = %d err=%v, want >= 1", count, err)
+	}
 	if err := client.ClearHeartbeat(ctx, workerID); err != nil {
 		t.Fatalf("ClearHeartbeat: %v", err)
 	}
 	if _, err := rdb.Get(ctx, heartbeatKey(workerID)).Result(); !errors.Is(err, redis.Nil) {
 		t.Fatalf("heartbeat after clear err = %v, want redis.Nil", err)
+	}
+	if count, err := client.HeartbeatCount(ctx); err != nil || count < 0 {
+		t.Fatalf("HeartbeatCount after clear = %d err=%v", count, err)
 	}
 }
 

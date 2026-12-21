@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -24,6 +25,11 @@ type Config struct {
 	QuotaMaxActiveJobs      int
 	QuotaMaxQueues          int
 	QuotaMaxAPIKeys         int
+	QuotaMaxSchedules       int
+	MetricsAddr             string
+	WorkerMetricsAddr       string
+	SchedulerMetricsAddr    string
+	SchedulerPollInterval   time.Duration
 	ShutdownTimeout         time.Duration
 	WorkerConcurrency       int
 	WorkerHandlerTimeout    time.Duration
@@ -77,6 +83,10 @@ func loadFrom(dotEnvPath string) (Config, error) {
 		AppPort:                 8080,
 		RateLimitRequests:       600,
 		RateLimitWindow:         time.Minute,
+		MetricsAddr:             "127.0.0.1:9090",
+		WorkerMetricsAddr:       "127.0.0.1:9091",
+		SchedulerMetricsAddr:    "127.0.0.1:9092",
+		SchedulerPollInterval:   5 * time.Second,
 		RedisAddr:               lookupOrDefault(lookup, "REDIS_ADDR", "localhost:6379"),
 		RedisDB:                 0,
 		ShutdownTimeout:         10 * time.Second,
@@ -244,8 +254,31 @@ func loadFrom(dotEnvPath string) (Config, error) {
 	intSetting("QUOTA_MAX_ACTIVE_JOBS", &cfg.QuotaMaxActiveJobs, 0, 100000000)
 	intSetting("QUOTA_MAX_QUEUES", &cfg.QuotaMaxQueues, 0, 1000000)
 	intSetting("QUOTA_MAX_API_KEYS", &cfg.QuotaMaxAPIKeys, 0, 1000000)
+	intSetting("QUOTA_MAX_SCHEDULES", &cfg.QuotaMaxSchedules, 0, 1000000)
 
 	durationSetting("RATE_LIMIT_WINDOW", &cfg.RateLimitWindow)
+	durationSetting("SCHEDULER_POLL_INTERVAL", &cfg.SchedulerPollInterval)
+	if val, ok := lookup("METRICS_ADDR"); ok {
+		cfg.MetricsAddr = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("WORKER_METRICS_ADDR"); ok {
+		cfg.WorkerMetricsAddr = strings.TrimSpace(val)
+	}
+	if val, ok := lookup("SCHEDULER_METRICS_ADDR"); ok {
+		cfg.SchedulerMetricsAddr = strings.TrimSpace(val)
+	}
+	for _, item := range []struct {
+		key   string
+		value string
+	}{
+		{"METRICS_ADDR", cfg.MetricsAddr},
+		{"WORKER_METRICS_ADDR", cfg.WorkerMetricsAddr},
+		{"SCHEDULER_METRICS_ADDR", cfg.SchedulerMetricsAddr},
+	} {
+		if err := validateListenAddr(item.key, item.value); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	durationSetting("RECONCILE_INTERVAL", &cfg.ReconcileInterval)
 	durationSetting("RECONCILE_STALE_AFTER", &cfg.ReconcileStaleAfter)
@@ -259,6 +292,25 @@ func loadFrom(dotEnvPath string) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// validateListenAddr validates an optional listener address. An empty value
+// disables the listener; otherwise the address must be a host:port pair with a
+// numeric port. A host may be empty (all interfaces), but the defaults bind to
+// loopback so metrics are not exposed publicly by default.
+func validateListenAddr(key, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	_, portText, err := net.SplitHostPort(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: must be host:port", key, raw)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid %s %q: port must be between 1 and 65535", key, raw)
+	}
+	return nil
 }
 
 func lookupOrDefault(lookup func(string) (string, bool), key, fallback string) string {

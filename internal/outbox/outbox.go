@@ -11,11 +11,18 @@ import (
 const EventJobDispatch = "job.dispatch"
 
 type JobDispatchEvent struct {
-	JobID string `json:"job_id"`
+	JobID         string `json:"job_id"`
+	CorrelationID string `json:"correlation_id,omitempty"`
 }
 
+// InsertDispatchEvent records a pending dispatch event derived from the
+// authoritative job row, so correlation metadata cannot drift from the job.
 func InsertDispatchEvent(ctx context.Context, tx pgx.Tx, jobID string) error {
-	payload, err := json.Marshal(JobDispatchEvent{JobID: jobID})
+	var correlationID string
+	if err := tx.QueryRow(ctx, `SELECT correlation_id FROM jobs WHERE id = $1`, jobID).Scan(&correlationID); err != nil {
+		return fmt.Errorf("load job correlation id: %w", err)
+	}
+	payload, err := json.Marshal(JobDispatchEvent{JobID: jobID, CorrelationID: correlationID})
 	if err != nil {
 		return fmt.Errorf("marshal dispatch event: %w", err)
 	}

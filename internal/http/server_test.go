@@ -16,6 +16,7 @@ import (
 
 	"github.com/theakinwande/relay/internal/auth"
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
 )
 
@@ -171,6 +172,7 @@ func TestCreateJob(t *testing.T) {
 				MaxAttempts:    input.MaxAttempts,
 				ScheduledAt:    input.ScheduledAt,
 				IdempotencyKey: input.IdempotencyKey,
+				CorrelationID:  input.CorrelationID,
 				CreatedAt:      now,
 				UpdatedAt:      now,
 			}, true, nil
@@ -204,6 +206,9 @@ func TestCreateJob(t *testing.T) {
 		}
 		if got.Status != jobs.StatusPending || got.MaxAttempts != 3 || got.Priority != 5 {
 			t.Fatalf("unexpected job response: %+v", got)
+		}
+		if got.CorrelationID != "req-123" {
+			t.Fatalf("correlation_id = %q, want req-123", got.CorrelationID)
 		}
 	})
 
@@ -623,6 +628,20 @@ func TestQueueConfigEndpoints(t *testing.T) {
 		t.Fatalf("update = %+v", gotUpdate)
 	}
 
+	// `name` is accepted for echo-compatibility but ignored: the path name wins.
+	req = httptest.NewRequest(http.MethodPut, "/v1/queues/emails", strings.NewReader(`{"name":"other","max_concurrency":2}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("put queue with name status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if gotUpdate.MaxConcurrency == nil || *gotUpdate.MaxConcurrency != 2 {
+		t.Fatalf("update = %+v, want max_concurrency 2", gotUpdate)
+	}
+	if !strings.Contains(rec.Body.String(), `"name":"emails"`) {
+		t.Fatalf("response name = %s, want path name emails", rec.Body.String())
+	}
+
 	for _, bad := range []string{
 		`{"max_concurrency":0}`,
 		`{"default_max_attempts":21}`,
@@ -946,5 +965,51 @@ func TestQuotaExceededMapsTo429(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), `"code":"quota_exceeded"`) {
 		t.Fatalf("quota response = %d %s, want 429 quota_exceeded", rec.Code, rec.Body.String())
+	}
+}
+
+func TestServerHTTPMetrics(t *testing.T) {
+	metrics := observability.New(observability.Sources{})
+	store := fakeJobStore{
+		createFn: func(_ context.Context, input jobs.CreateInput) (jobs.Job, bool, error) {
+			return jobs.Job{ID: "00000000-0000-4000-8000-000000000001", Queue: input.Queue, TaskName: input.TaskName, Payload: input.Payload, ProjectID: input.ProjectID}, true, nil
+		},
+	}
+	srv := NewServer(newTestLogger(), fakeReadiness{}, store, WithAuth(testAuthenticator{}, ""), WithMetrics(metrics))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(`{"queue":"emails","task_name":"send","payload":{}}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "/missing", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing status = %d", rec.Code)
+	}
+	// Non-standard methods must map to the bounded OTHER label.
+	req = httptest.NewRequest("BREW", "/healthz", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	scrape := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(scrape, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := scrape.Body.String()
+	for _, want := range []string{
+		`relay_http_requests_total{code="2xx",method="POST"} 1`,
+		`relay_http_requests_total{code="4xx",method="GET"} 1`,
+		`relay_http_requests_total{code="4xx",method="OTHER"} 1`,
+		"relay_jobs_submitted_total 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q", want)
+		}
+	}
+	for _, banned := range []string{"BREW", "job_id", "project_id", "request_id"} {
+		if strings.Contains(body, banned) {
+			t.Errorf("metrics leaked unbounded value %q", banned)
+		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/theakinwande/relay/internal/config"
 	"github.com/theakinwande/relay/internal/database"
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/outbox"
 	"github.com/theakinwande/relay/internal/queue"
 	"github.com/theakinwande/relay/internal/worker"
@@ -63,6 +64,23 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	sources := observability.DBSources(pool)
+	sources.Logger = logger
+	sources.RedisPending = q.PendingCount
+	sources.WorkerHeartbeats = q.HeartbeatCount
+	metrics := observability.New(sources)
+	if cfg.WorkerMetricsAddr != "" {
+		metricsSrv, err := observability.StartServer(cfg.WorkerMetricsAddr, metrics, logger)
+		if err != nil {
+			return fmt.Errorf("start metrics server: %w", err)
+		}
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = metricsSrv.Shutdown(shutdownCtx)
+		}()
+	}
+
 	repo := jobs.NewRepository(pool)
 	w, err := worker.New(repo, q, registry, logger, worker.Config{
 		ID:                workerID(),
@@ -82,6 +100,7 @@ func run(logger *slog.Logger) error {
 		},
 		CleanupInterval:  cfg.CleanupInterval,
 		CleanupBatchSize: cfg.CleanupBatchSize,
+		Metrics:          metrics,
 		ShutdownTimeout:  cfg.ShutdownTimeout,
 	})
 	if err != nil {

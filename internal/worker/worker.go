@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/theakinwande/relay/internal/jobs"
+	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
 )
 
@@ -52,6 +53,7 @@ type Config struct {
 	Retention          jobs.RetentionPolicy
 	CleanupInterval    time.Duration
 	CleanupBatchSize   int
+	Metrics            *observability.Metrics
 	ShutdownTimeout    time.Duration
 }
 
@@ -238,7 +240,7 @@ readLoop:
 
 func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 	if !jobs.IsValidUUID(msg.JobID) {
-		w.logger.Warn("discarding malformed queue message", "worker_id", w.cfg.ID, "message_id", msg.ID)
+		w.logger.Warn("discarding malformed queue message", "worker_id", w.cfg.ID, "message_id", msg.ID, "correlation_id", msg.CorrelationID)
 		w.ack(msg.ID)
 		return
 	}
@@ -251,7 +253,7 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 			// Leave the message pending: pending-entry recovery will
 			// redeliver it after the visibility timeout once a slot frees.
 			w.logger.Info("queue concurrency limit reached; leaving message pending",
-				"worker_id", w.cfg.ID, "job_id", msg.JobID, "message_id", msg.ID)
+				"worker_id", w.cfg.ID, "job_id", msg.JobID, "message_id", msg.ID, "correlation_id", msg.CorrelationID)
 			return
 		}
 		if errors.Is(err, jobs.ErrNotRunnable) || errors.Is(err, jobs.ErrNotFound) {
@@ -262,6 +264,7 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 			"worker_id", w.cfg.ID,
 			"job_id", msg.JobID,
 			"message_id", msg.ID,
+			"correlation_id", msg.CorrelationID,
 			"error", err,
 		)
 		return
@@ -276,7 +279,9 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 	} else {
 		handlerCtx, cancelHandler := context.WithTimeout(baseCtx, w.cfg.HandlerTimeout)
 		stopPolling := w.startCancellationPoller(handlerCtx, cancelHandler, claim.Job.ID)
+		execStart := time.Now()
 		handlerErr = executeHandler(handlerCtx, handler, claim.Job)
+		w.cfg.Metrics.ObserveExecution(time.Since(execStart))
 		stopPolling()
 		cancelHandler()
 		permanent = IsPermanent(handlerErr)
@@ -286,6 +291,7 @@ func (w *Worker) handleMessage(baseCtx context.Context, msg queue.Message) {
 		w.logger.Error("failed to record job outcome; leaving message pending",
 			"worker_id", w.cfg.ID,
 			"job_id", claim.Job.ID,
+			"correlation_id", claim.Job.CorrelationID,
 			"attempt", claim.AttemptNumber,
 			"message_id", msg.ID,
 			"error", err,
@@ -305,15 +311,23 @@ func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error, permanent boo
 				w.logger.Warn("ignoring outcome for superseded attempt",
 					"worker_id", w.cfg.ID,
 					"job_id", claim.Job.ID,
+					"correlation_id", claim.Job.CorrelationID,
 					"attempt", claim.AttemptNumber,
 				)
 				return nil
 			}
 			return err
 		}
+		w.cfg.Metrics.IncAttemptFailed()
+		if permanent || claim.AttemptNumber >= claim.Job.MaxAttempts {
+			w.cfg.Metrics.IncJobFailed()
+		} else {
+			w.cfg.Metrics.IncJobRetried()
+		}
 		w.logger.Warn("job attempt failed",
 			"worker_id", w.cfg.ID,
 			"job_id", claim.Job.ID,
+			"correlation_id", claim.Job.CorrelationID,
 			"queue", claim.Job.Queue,
 			"task_name", claim.Job.TaskName,
 			"attempt", claim.AttemptNumber,
@@ -329,15 +343,18 @@ func (w *Worker) recordOutcome(claim jobs.Claim, handlerErr error, permanent boo
 			w.logger.Warn("ignoring outcome for superseded attempt",
 				"worker_id", w.cfg.ID,
 				"job_id", claim.Job.ID,
+				"correlation_id", claim.Job.CorrelationID,
 				"attempt", claim.AttemptNumber,
 			)
 			return nil
 		}
 		return err
 	}
+	w.cfg.Metrics.IncJobCompleted()
 	w.logger.Info("job completed",
 		"worker_id", w.cfg.ID,
 		"job_id", claim.Job.ID,
+		"correlation_id", claim.Job.CorrelationID,
 		"queue", claim.Job.Queue,
 		"task_name", claim.Job.TaskName,
 		"attempt", claim.AttemptNumber,
@@ -397,6 +414,10 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 		ttl = time.Second
 	}
 
+	lastSuccess := time.Now()
+	w.cfg.Metrics.SetWorkerConcurrency(w.cfg.Concurrency)
+	w.cfg.Metrics.SetHeartbeatAge(0)
+
 	setHeartbeat := func() {
 		payload, err := json.Marshal(struct {
 			WorkerID    string    `json:"worker_id"`
@@ -410,9 +431,15 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 		if err != nil {
 			return
 		}
-		if err := w.source.SetHeartbeat(ctx, w.cfg.ID, payload, ttl); err != nil && ctx.Err() == nil {
-			w.logger.Warn("failed to set worker heartbeat", "worker_id", w.cfg.ID, "error", err)
+		if err := w.source.SetHeartbeat(ctx, w.cfg.ID, payload, ttl); err != nil {
+			if ctx.Err() == nil {
+				w.logger.Warn("failed to set worker heartbeat", "worker_id", w.cfg.ID, "error", err)
+			}
+			w.cfg.Metrics.SetHeartbeatAge(time.Since(lastSuccess))
+			return
 		}
+		lastSuccess = time.Now()
+		w.cfg.Metrics.SetHeartbeatAge(0)
 	}
 
 	setHeartbeat()
@@ -424,6 +451,7 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			setHeartbeat()
+			w.cfg.Metrics.SetHeartbeatAge(time.Since(lastSuccess))
 		}
 	}
 }
