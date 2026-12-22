@@ -19,9 +19,13 @@ import (
 	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/queue"
 	"github.com/theakinwande/relay/internal/schedule"
+	"github.com/theakinwande/relay/internal/version"
 )
 
 func main() {
+	if version.PrintIfRequested(os.Stdout, "relay-api", os.Args[1:]) {
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	if err := run(logger); err != nil {

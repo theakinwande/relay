@@ -14,9 +14,13 @@ import (
 	"github.com/theakinwande/relay/internal/jobs"
 	"github.com/theakinwande/relay/internal/observability"
 	"github.com/theakinwande/relay/internal/schedule"
+	"github.com/theakinwande/relay/internal/version"
 )
 
 func main() {
+	if version.PrintIfRequested(os.Stdout, "relay-scheduler", os.Args[1:]) {
+		return
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if err := run(logger); err != nil {
 		logger.Error("scheduler exited with error", "error", err)

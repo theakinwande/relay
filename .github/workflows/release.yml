@@ -1,0 +1,195 @@
+name: Release verification
+
+# Builds and scans release images without publishing anything. Pushing to a
+# registry and creating GitHub Releases are intentionally NOT implemented;
+# they require a separate, reviewed, environment-protected workflow and
+# explicit authorization. See docs/RELEASE.md.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing verified release tag (for example v0.1.0-rc.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: '1.26.x'
+
+jobs:
+  preflight:
+    name: Validate release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      sha: ${{ steps.meta.outputs.sha }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate SemVer tag and collect metadata
+        id: meta
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ ! "$tag" =~ $semver ]]; then
+            echo "::error::tag '$tag' is not Semantic Versioning (expected vMAJOR.MINOR.PATCH[-pre])"
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          build_date="$(git show -s --format=%cI HEAD)"
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "sha=$sha"
+            echo "build_date=$build_date"
+          } >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nversion=%s\nsha=%s\nbuild_date=%s\n' "$tag" "${tag#v}" "$sha" "$build_date"
+
+      - name: Verify the tagged commit is reachable from main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo '::error::tagged commit is not reachable from origin/main'
+            exit 1
+          fi
+
+      - name: Verify CI succeeded for the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          successes="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+          if [ "$successes" -lt 1 ]; then
+            echo "::error::no successful CI run found for commit $SHA"
+            exit 1
+          fi
+          echo "successful CI runs for $SHA: $successes"
+
+      - name: Verify release metadata exists
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          grep -Fq "## [$VERSION]" CHANGELOG.md
+          test -f docs/RELEASE_NOTES_TEMPLATE.md
+
+  build:
+    name: Build and scan ${{ matrix.target }}
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: api
+            image: relay-api
+          - target: worker
+            image: relay-worker
+          - target: scheduler
+            image: relay-scheduler
+          - target: backup
+            image: relay-backup
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          fetch-depth: 1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - name: Build image with SBOM and provenance (no publish)
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.sha }}
+          BUILD_DATE: ${{ needs.preflight.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker buildx build \
+            --target "$TARGET" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$COMMIT" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            --provenance=mode=max \
+            --sbom=true \
+            --output "type=oci,dest=dist/${TARGET}.oci.tar" \
+            .
+          docker buildx build \
+            --target "$TARGET" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$COMMIT" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            --tag "${{ matrix.image }}:${VERSION}" \
+            --load \
+            .
+
+      - name: Scan image for HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          # Policy: fail on HIGH/CRITICAL findings that have a fix. Unfixed
+          # findings are reported in the artifact but do not block; see
+          # docs/RELEASE.md for the review policy.
+          image-ref: ${{ matrix.image }}:${{ needs.preflight.outputs.version }}
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          vuln-type: os,library
+          output: dist/trivy-${{ matrix.target }}.txt
+
+      - name: Record image identity and checksums
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker image inspect "${IMAGE}:${VERSION}" --format '{{.Id}}' > "dist/${TARGET}.image-id.txt"
+          (cd dist && sha256sum ./*.oci.tar ./*.image-id.txt ./trivy-*.txt > checksums.txt)
+
+      - name: Upload SBOM/provenance and scan artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+# Publishing is intentionally absent. A future publish job must:
+#   - run only from this verified tag, in a protected `release` environment;
+#   - request `packages: write` (and `contents: write` only for a GitHub Release);
+#   - push the exact tested image digests to GHCR, never rebuild silently;
+#   - attach SBOMs, checksums, and digests to the release.

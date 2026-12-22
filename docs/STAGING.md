@@ -140,7 +140,8 @@ and restart, and migrations run explicitly before rollout.
 ## 6. Deployment procedure (unverified until executed on staging)
 
 1.  **Validate artifact identity.** Confirm the four image digests against
-    `docs/RELEASE.md`/release notes and `docker image inspect`.
+    `docs/RELEASE.md`/release notes, `docker image inspect`, and that each
+    runtime binary reports the expected version with `--version`.
 2.  **Verify configuration.** Render Compose (`docker compose config`), then
     start each process once; strict validation must pass. Do not print secret
     values.
