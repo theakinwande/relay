@@ -1,0 +1,377 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Read-only token: every job only needs to fetch the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned so CI and local runs use the same migration and vulnerability
+  # tooling as documented in docs/DEVELOPMENT.md.
+  GOOSE_VERSION: v3.30.2
+  GOVULNCHECK_VERSION: v1.11.0
+
+jobs:
+  quality:
+    name: Format, vet, and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal sdk)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::The following Go files need gofmt:"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build all packages and commands
+        run: go build ./...
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      # Integration tests self-skip when RELAY_TEST_DATABASE_URL and
+      # RELAY_TEST_REDIS_ADDR are unset, so this job exercises unit tests only.
+      - name: Run unit tests
+        run: go test -count=1 ./...
+
+  integration:
+    name: Integration tests (PostgreSQL + Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay_ci_password
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Ephemeral service-container credentials, not production secrets.
+      DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+      RELAY_TEST_DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+      RELAY_TEST_REDIS_ADDR: 127.0.0.1:6379
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install goose
+        run: |
+          GOBIN="$(go env GOPATH)/bin" go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Apply migrations
+        run: goose -dir migrations postgres "$DATABASE_URL" up
+
+      - name: Verify no migrations are pending
+        run: |
+          status="$(goose -dir migrations postgres "$DATABASE_URL" status)"
+          printf '%s\n' "$status"
+          if printf '%s\n' "$status" | grep -q 'Pending'; then
+            echo '::error::Migrations remain pending after goose up'
+            exit 1
+          fi
+
+      - name: Run integration tests
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./... | tee /tmp/integration-tests.log
+
+      # Assert the required PostgreSQL and Redis integration tests ran and
+      # passed, and that nothing self-skipped, without re-executing the suite.
+      - name: Verify integration tests executed and did not skip
+        run: |
+          if grep -q -- '--- SKIP' /tmp/integration-tests.log; then
+            echo '::error::At least one test was skipped; integration services are not configured correctly:'
+            grep -- '--- SKIP' /tmp/integration-tests.log
+            exit 1
+          fi
+          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable; do
+            if ! grep -q -- "--- PASS: ${test}" /tmp/integration-tests.log; then
+              echo "::error::${test} did not run and pass"
+              exit 1
+            fi
+          done
+
+  race:
+    name: Race detector (PostgreSQL + Redis)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay_ci_password
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+      RELAY_TEST_DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+      RELAY_TEST_REDIS_ADDR: 127.0.0.1:6379
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install goose
+        run: |
+          GOBIN="$(go env GOPATH)/bin" go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Apply migrations
+        run: goose -dir migrations postgres "$DATABASE_URL" up
+
+      - name: Run race detector with integration tests enabled
+        run: |
+          set -o pipefail
+          go test -race -count=1 -v ./... | tee /tmp/race-tests.log
+
+      # Assert the required integration tests ran under the race detector
+      # without re-executing the suite.
+      - name: Verify integration tests ran under the race detector
+        run: |
+          if grep -q -- '--- SKIP' /tmp/race-tests.log; then
+            echo '::error::At least one test was skipped under the race detector:'
+            grep -- '--- SKIP' /tmp/race-tests.log
+            exit 1
+          fi
+          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable; do
+            if ! grep -q -- "--- PASS: ${test}" /tmp/race-tests.log; then
+              echo "::error::${test} did not run and pass under the race detector"
+              exit 1
+            fi
+          done
+
+  migrations:
+    name: Migrations from an empty database
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: relay
+          POSTGRES_PASSWORD: relay_ci_password
+          POSTGRES_DB: relay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay -d relay"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+      RELAY_TEST_DATABASE_URL: postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install goose
+        run: |
+          GOBIN="$(go env GOPATH)/bin" go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Validate migration filenames and ordering
+        run: |
+          by_name="$(for f in migrations/*.sql; do basename "$f" | cut -d_ -f1; done)"
+          printf 'Migration versions in filename order:\n%s\n' "$by_name"
+          if printf '%s\n' "$by_name" | grep -Evq '^[0-9]+$'; then
+            echo '::error::Migration filenames must start with a numeric version followed by "_"'
+            exit 1
+          fi
+          duplicates="$(printf '%s\n' "$by_name" | sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::Duplicate migration version numbers:"
+            printf '%s\n' "$duplicates"
+            exit 1
+          fi
+          by_version="$(printf '%s\n' "$by_name" | sort -n)"
+          if [ "$by_name" != "$by_version" ]; then
+            echo '::error::Migration filenames must sort in the same order as their numeric versions'
+            exit 1
+          fi
+
+      - name: Apply all migrations to the empty database
+        run: goose -dir migrations postgres "$DATABASE_URL" up
+
+      - name: Verify migrations are applied and none are pending
+        run: |
+          status="$(goose -dir migrations postgres "$DATABASE_URL" status)"
+          printf '%s\n' "$status"
+          if printf '%s\n' "$status" | grep -q 'Pending'; then
+            echo '::error::Migrations remain pending after goose up'
+            exit 1
+          fi
+          goose -dir migrations postgres "$DATABASE_URL" version
+
+      - name: Verify rollback and re-apply ordering
+        run: |
+          goose -dir migrations postgres "$DATABASE_URL" down-to 0
+          goose -dir migrations postgres "$DATABASE_URL" up
+          status="$(goose -dir migrations postgres "$DATABASE_URL" status)"
+          printf '%s\n' "$status"
+          if printf '%s\n' "$status" | grep -q 'Pending'; then
+            echo '::error::Migrations remain pending after down/up cycle'
+            exit 1
+          fi
+
+      - name: Verify the applied version matches the latest migration
+        run: |
+          latest="$(for f in migrations/*.sql; do basename "$f" | cut -d_ -f1; done | sort -n | tail -1)"
+          current="$(goose -dir migrations postgres "$DATABASE_URL" version 2>&1 | awk '{print $NF}')"
+          printf 'latest migration: %s, applied version: %s\n' "$latest" "$current"
+          if [ -z "$current" ] || [ "$((10#$current))" -ne "$((10#$latest))" ]; then
+            echo '::error::Applied migration version does not match the latest migration file'
+            exit 1
+          fi
+
+  vulnerability:
+    name: Go vulnerability check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          # go.mod requires Go >= 1.26.0; use the latest 1.26 patch so Go
+          # standard-library security fixes are included.
+          go-version: '1.26.x'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install govulncheck
+        run: |
+          GOBIN="$(go env GOPATH)/bin" go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # govulncheck exit codes: 0 = no findings, 3 = vulnerabilities found,
+      # anything else = tooling or network failure. Classify them separately so
+      # a scanner failure is never mistaken for a clean dependency report.
+      - name: Run govulncheck
+        run: |
+          set +e
+          govulncheck ./...
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              echo 'govulncheck found no known vulnerabilities.'
+              ;;
+            3)
+              echo '::error::govulncheck reported known vulnerabilities. Review the report and upgrade the affected module; findings are not auto-fixed.'
+              exit 3
+              ;;
+            *)
+              echo "::error::govulncheck failed to run (exit ${status}). Treat this as a tooling or network failure, not a vulnerability finding."
+              exit "$status"
+              ;;
+          esac

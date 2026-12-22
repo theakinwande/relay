@@ -31,11 +31,18 @@ test/job-repository
 ## Code quality checks
 
 ``` bash
-gofmt -w .
-go mod tidy
+gofmt -l cmd internal sdk
 go vet ./...
-go test -race ./...
+go build ./...
+go test -count=1 ./...
+go test -race -count=1 ./...
 ```
+
+CI (`.github/workflows/ci.yml`) additionally runs the PostgreSQL and Redis
+integration tests against disposable service containers, verifies migrations
+from an empty database, and runs `govulncheck`. See the
+[Development Guide](docs/DEVELOPMENT.md#continuous-integration) for how to
+reproduce those checks locally.
 
 ## Pull request checklist
 

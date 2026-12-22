@@ -100,7 +100,7 @@ decisions.
 Install Goose:
 
 ``` bash
-go install github.com/pressly/goose/v3/cmd/goose@latest
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 ```
 
 ## Local setup
@@ -374,7 +374,12 @@ schedules are UTC-only and coalesce missed intervals rather than
 backfilling them.
 
 Read [Development Guide](docs/DEVELOPMENT.md) before contributing and
-[Roadmap](docs/ROADMAP.md) for the planned implementation sequence.
+[Roadmap](docs/ROADMAP.md) for the planned implementation sequence. GitHub
+Actions runs `.github/workflows/ci.yml` on pull requests and pushes to
+`main`: formatting, `go vet`, build, unit tests, PostgreSQL/Redis
+integration tests, race detection, migrations from an empty database, and a
+`govulncheck` scan. See the Development Guide for the equivalent local
+commands.
 
 ## License
 

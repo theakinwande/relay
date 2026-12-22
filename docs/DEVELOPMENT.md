@@ -10,7 +10,7 @@ Install:
 -   Goose CLI.
 
 ``` bash
-go install github.com/pressly/goose/v3/cmd/goose@latest
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
 ```
 
 ## First-time setup
@@ -282,6 +282,97 @@ Apply migrations through 00010 (`00007` correlation ID, `00008` schedules,
 running database-backed tests. The test suite expects the database to be
 at the latest migration.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on pull requests targeting `main`, pushes to
+`main`, and manual `workflow_dispatch`. It requests only `contents: read`,
+pins action versions, and pins `goose` v3.30.2 and `govulncheck` v1.11.0.
+CI selects the latest Go 1.26 patch (`1.26.x`), consistent with the
+`go 1.26.0` minimum in `go.mod`, so Go standard-library security fixes are
+included without editing module dependencies.
+
+The workflow has six jobs:
+
+-   **Format, vet, and build** — fails if `gofmt -l cmd internal sdk`
+  lists a file, or if `go vet ./...` or `go build ./...` fails.
+-   **Unit tests** — runs `go test -count=1 ./...` with no database or
+  Redis environment variables, so integration tests self-skip.
+-   **Integration tests** — starts isolated `postgres:16-alpine` and
+  `redis:7-alpine` service containers with health checks, installs goose,
+  applies all migrations, and runs `go test -count=1 -v ./...` with
+  `RELAY_TEST_DATABASE_URL` and `RELAY_TEST_REDIS_ADDR`. It inspects the
+  verbose log and fails if any test reported `--- SKIP` or if the
+  PostgreSQL repository test and Redis stream-retention test did not
+  report `--- PASS`, proving integration tests ran without re-executing
+  them.
+-   **Race detector** — uses the same services and migrations and runs
+  `go test -race -count=1 -v ./...`, then applies the same log assertions
+  for skips and required passing tests.
+-   **Migrations from an empty database** — rejects malformed, duplicate,
+  or misordered migration version prefixes, applies every migration with
+  goose to an empty database, fails if `goose status` reports `Pending`,
+  rolls back with `down-to 0` and reapplies, and confirms the applied
+  version matches the latest migration file.
+-   **Go vulnerability check** — installs pinned `govulncheck` and runs
+  `govulncheck ./...`. Exit code `0` passes, `3` fails the job with
+  known reachable vulnerability findings, and any other exit code is
+  reported as a tooling or network failure rather than a clean result.
+
+CI service containers and credentials are ephemeral per run; no repository
+secrets are required, so forked pull requests run the same checks. CI does
+not deploy, publish artifacts, or use external services other than GitHub
+Actions and the Go vulnerability database at `vuln.go.dev`.
+
+To run the same checks locally, use a disposable PostgreSQL and Redis
+instance and apply migrations first:
+
+``` bash
+gofmt -l cmd internal sdk
+go vet ./...
+go build ./...
+# Unit-only run; integration tests self-skip while service env vars are unset.
+go test -count=1 ./...
+
+go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+export DATABASE_URL='postgres://relay:relay_ci_password@127.0.0.1:5432/relay?sslmode=disable'
+goose -dir migrations postgres "$DATABASE_URL" up
+
+export RELAY_TEST_DATABASE_URL="$DATABASE_URL"
+export RELAY_TEST_REDIS_ADDR='127.0.0.1:6379'
+go test -count=1 ./...
+go test -race -count=1 ./...
+
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+govulncheck ./...
+```
+
+What a failed CI run means:
+
+-   Formatting failure: run `gofmt -w` on the reported files.
+-   `go vet` or build failure: fix the static-analysis or compilation
+  error.
+-   Unit, integration, or race test failure: fix the failing test or
+  production code. In CI, database or Redis tests cannot silently skip
+  because the integration and race jobs assert `--- PASS` for required
+  tests and reject any `--- SKIP` in the verbose test output; a skip there
+  indicates broken service configuration or migrations.
+-   Migration job failure: a migration failed to apply or roll back,
+  version prefixes are duplicated, malformed, or out of order, pending
+  migrations remain, or the applied version does not match the latest
+  migration file.
+-   Vulnerability job failure with exit code `3`: review the reported
+  reachable vulnerabilities and upgrade the affected Go toolchain patch or
+  module deliberately. Any other nonzero exit is a scanner or network
+  failure, not a vulnerability finding.
+
+`govulncheck` uses source mode and only reports vulnerabilities reachable
+from Relay's code; it can miss vulnerabilities reached through reflection
+or `unsafe`, it requires network access to `vuln.go.dev`, and it never
+upgrades dependencies automatically. Run `go install
+golang.org/x/vuln/cmd/govulncheck@v1.11.0` and `govulncheck ./...` with the
+latest Go 1.26 patch installed; older patches may report Go standard
+library advisories already fixed upstream.
+
 ## Operational behaviour
 
 -   `POST /v1/jobs` accepts optional `scheduled_at`, `idempotency_key`,
@@ -430,11 +521,16 @@ ORDER BY id DESC;
 ## Before opening a pull request
 
 ``` bash
-gofmt -w .
-go mod tidy
+gofmt -l cmd internal sdk
 go vet ./...
-go test -race ./...
+go build ./...
+go test -count=1 ./...
+go test -race -count=1 ./...
 ```
 
-Also verify migrations against a clean database and check that no
-secrets or local environment files are staged.
+Also run the PostgreSQL and Redis integration suite with
+`RELAY_TEST_DATABASE_URL` and `RELAY_TEST_REDIS_ADDR` pointed at
+disposable services, verify migrations against a clean database, and check
+that no secrets or local environment files are staged. These are the same
+checks run by `.github/workflows/ci.yml`; see Continuous integration above
+for the exact commands and failure meanings.
