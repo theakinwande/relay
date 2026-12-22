@@ -129,6 +129,22 @@ jobs:
           GOBIN="$(go env GOPATH)/bin" go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      # The backup/restore integration tests use standard PostgreSQL client
+      # tools. Match the PostgreSQL 16 service container so a newer pg_dump
+      # does not emit settings unsupported by the restore server.
+      - name: Install PostgreSQL 16 client tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          pg_dump --version
+          pg_restore --version
+
       - name: Apply migrations
         run: goose -dir migrations postgres "$DATABASE_URL" up
 
@@ -155,7 +171,7 @@ jobs:
             grep -- '--- SKIP' /tmp/integration-tests.log
             exit 1
           fi
-          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable; do
+          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable TestBackupVerifyRestoreRoundTrip TestRestoredPendingJobsFlowThroughOutboxAndWorker; do
             if ! grep -q -- "--- PASS: ${test}" /tmp/integration-tests.log; then
               echo "::error::${test} did not run and pass"
               exit 1
@@ -212,6 +228,22 @@ jobs:
           GOBIN="$(go env GOPATH)/bin" go install "github.com/pressly/goose/v3/cmd/goose@${GOOSE_VERSION}"
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      # The backup/restore integration tests use standard PostgreSQL client
+      # tools. Match the PostgreSQL 16 service container so a newer pg_dump
+      # does not emit settings unsupported by the restore server.
+      - name: Install PostgreSQL 16 client tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          pg_dump --version
+          pg_restore --version
+
       - name: Apply migrations
         run: goose -dir migrations postgres "$DATABASE_URL" up
 
@@ -229,7 +261,7 @@ jobs:
             grep -- '--- SKIP' /tmp/race-tests.log
             exit 1
           fi
-          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable; do
+          for test in TestRepositoryCreateAndGetByID TestStreamRetentionBasicAndRepeatable TestBackupVerifyRestoreRoundTrip TestRestoredPendingJobsFlowThroughOutboxAndWorker; do
             if ! grep -q -- "--- PASS: ${test}" /tmp/race-tests.log; then
               echo "::error::${test} did not run and pass under the race detector"
               exit 1

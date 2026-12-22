@@ -413,6 +413,28 @@ PostgreSQL owns durable job state and execution history. Redis Streams
 transports work between Relay processes. Recovery procedures must
 reconcile transport state with durable database state.
 
+### Backup and recovery
+
+The durable state in PostgreSQL is backed up with the standalone
+`relay-backup` command: custom-format `pg_dump` archives accompanied by a
+JSON manifest with timestamp, database name, PostgreSQL/pg_dump versions,
+size, and SHA-256 checksum. Verification checks the manifest, file
+regularity, size, checksum, and `pg_restore --list` archive readability
+without modifying any database. Restore refuses non-empty targets, verifies
+the archive before connecting to the target, and runs `pg_restore` in a
+single transaction without owner/privilege copies.
+
+The implemented strategy is backup-only daily logical backups with initial
+targets of 24-hour RPO and 60-minute RTO for small-instance recovery
+exercises. It does not implement WAL archiving, PITR, continuous archiving,
+or off-site/encrypted storage; those remain production operator
+responsibilities. Redis can be rebuilt empty: workers recreate the consumer
+group, the outbox publisher republishes unpublished events, and
+reconciliation redispatches stranded pending jobs. Because Relay is
+at-least-once, jobs restored to pre-backup states may execute again and
+handlers must remain idempotent. See
+[Backup and Recovery Runbook](BACKUP_RECOVERY.md).
+
 ## 8. Concurrency and scaling
 
 -   API instances can scale horizontally behind a reverse proxy.

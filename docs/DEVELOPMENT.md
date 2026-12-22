@@ -8,6 +8,8 @@ Install:
 -   Docker Engine and Docker Compose v2.
 -   Git.
 -   Goose CLI.
+-   PostgreSQL client tools (`pg_dump` and `pg_restore`) matching the
+    server major version for backup and restore tests.
 
 ``` bash
 go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
@@ -209,6 +211,7 @@ make run-scheduler
 make build
 make build-worker
 make build-scheduler
+make build-backup
 make test
 make vet
 make fmt
@@ -267,7 +270,13 @@ missed-interval coalescing, high-volume bounded scheduler batches,
 schedule-quota concurrency and per-project overrides, occurrence cleanup
 with expired jobs, cleanup/retention robustness under shared-database
 parallel tests, and correlation IDs through PostgreSQL, outbox, Redis
-Streams, and worker execution/logging. Unit tests cover retry policy
+Streams, and worker execution/logging. PostgreSQL backup integration tests
+create disposable databases, populate a representative fixture, and exercise
+backup, verification, restore into a separate empty database, integrity and
+schema comparisons, failure paths, and restored pending-job flow through
+outbox, Redis Streams, and a worker; they require `pg_dump` and `pg_restore`
+matching the server major version (and Redis for the recovery test). Unit
+tests cover retry policy
 calculation, permanent error propagation, Redis read interruption
 handling, worker recovery ticks, cron parsing, UTC-only validation and
 timezone-prefix rejection, deterministic schedule keys, HTTP schedule
@@ -298,16 +307,16 @@ The workflow has six jobs:
 -   **Unit tests** — runs `go test -count=1 ./...` with no database or
   Redis environment variables, so integration tests self-skip.
 -   **Integration tests** — starts isolated `postgres:16-alpine` and
-  `redis:7-alpine` service containers with health checks, installs goose,
-  applies all migrations, and runs `go test -count=1 -v ./...` with
-  `RELAY_TEST_DATABASE_URL` and `RELAY_TEST_REDIS_ADDR`. It inspects the
-  verbose log and fails if any test reported `--- SKIP` or if the
-  PostgreSQL repository test and Redis stream-retention test did not
-  report `--- PASS`, proving integration tests ran without re-executing
-  them.
--   **Race detector** — uses the same services and migrations and runs
-  `go test -race -count=1 -v ./...`, then applies the same log assertions
-  for skips and required passing tests.
+  `redis:7-alpine` service containers with health checks, installs goose
+  and PostgreSQL 16 client tools, applies all migrations, and runs
+  `go test -count=1 -v ./...` with `RELAY_TEST_DATABASE_URL` and
+  `RELAY_TEST_REDIS_ADDR`. It inspects the verbose log and fails if any
+  test reported `--- SKIP` or if required PostgreSQL, Redis, backup/restore,
+  and restored-job recovery tests did not report `--- PASS`, proving
+  integration tests ran without re-executing them.
+-   **Race detector** — uses the same services, client tools, and migrations
+  and runs `go test -race -count=1 -v ./...`, then applies the same log
+  assertions for skips and required passing tests.
 -   **Migrations from an empty database** — rejects malformed, duplicate,
   or misordered migration version prefixes, applies every migration with
   goose to an empty database, fails if `goose status` reports `Pending`,
@@ -470,6 +479,13 @@ library advisories already fixed upstream.
 ``` bash
 docker exec -it relay-postgres psql -U relay -d relay
 ```
+
+Backup, manifest verification, clean-target restore, Redis/outbox recovery,
+and disaster-recovery procedures are documented in
+[Backup and Recovery](BACKUP_RECOVERY.md). The standalone tool is built with
+`make build-backup` and configured through environment variables; it is not
+started by the API, worker, or scheduler. PostgreSQL is the durable source
+of truth and Redis Streams is transport only.
 
 Useful SQL:
 

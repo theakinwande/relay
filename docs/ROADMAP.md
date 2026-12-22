@@ -107,5 +107,8 @@ Before calling Relay production-ready, verify:
 -   Retries are bounded and observable.
 -   Tenant boundaries are enforced.
 -   Secrets are not exposed in logs or responses.
--   Database migrations and backup/restore procedures are tested.
+-   Database migrations and backup-only PostgreSQL restore procedures are
+    tested; production RPO/RTO targets, PITR/WAL archiving, encrypted
+    off-site backup storage, and load/recovery tests require environment
+    validation (see `docs/BACKUP_RECOVERY.md`).
 -   Load and failure tests have documented results.

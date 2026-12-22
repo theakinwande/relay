@@ -68,10 +68,12 @@ decisions.
 .
 ├── cmd/
 │   ├── api/             # HTTP API process
+│   ├── relay-backup/    # One-shot backup, verify, and restore command
 │   ├── scheduler/       # Recurring-job scheduler process
 │   └── worker/          # Worker and outbox publisher process
 ├── internal/
 │   ├── auth/
+│   ├── backup/          # PostgreSQL backup, verification, and restore
 │   ├── config/
 │   ├── database/
 │   ├── http/
@@ -359,6 +361,7 @@ make tidy           # Tidy Go dependencies
 -   [x] Execution latency, throughput, queue depth, and worker health metrics
 -   [x] Project schedule quotas and occurrence cleanup with job retention
 -   [x] Safe Redis Stream retention for acknowledged history
+-   [x] PostgreSQL backup, manifest verification, and clean-target restore command (see [Backup and Recovery Runbook](docs/BACKUP_RECOVERY.md))
 -   [ ] Dashboard (Phase 6)
 
 ## Development notes
@@ -374,7 +377,12 @@ schedules are UTC-only and coalesce missed intervals rather than
 backfilling them.
 
 Read [Development Guide](docs/DEVELOPMENT.md) before contributing and
-[Roadmap](docs/ROADMAP.md) for the planned implementation sequence. GitHub
+[Roadmap](docs/ROADMAP.md) for the planned implementation sequence. For
+PostgreSQL backup, verification, clean-target restore, Redis recovery, and
+disaster-recovery procedures, see
+[Backup and Recovery](docs/BACKUP_RECOVERY.md). The implemented backup
+workflow is daily backup-only (custom-format `pg_dump` plus manifest and
+checksum); it is not point-in-time recovery. GitHub
 Actions runs `.github/workflows/ci.yml` on pull requests and pushes to
 `main`: formatting, `go vet`, build, unit tests, PostgreSQL/Redis
 integration tests, race detection, migrations from an empty database, and a
