@@ -41,8 +41,8 @@ go test -race -count=1 ./...
 CI (`.github/workflows/ci.yml`) additionally runs the PostgreSQL and Redis
 integration tests against disposable service containers, verifies migrations
 from an empty database, and runs `govulncheck`. See the
-[Development Guide](docs/DEVELOPMENT.md#continuous-integration) for how to
-reproduce those checks locally.
+[Development Guide](docs/DEVELOPMENT.md#testing) for how to reproduce those
+checks locally.
 
 ## Pull request checklist
 

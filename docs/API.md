@@ -205,7 +205,8 @@ the attempts endpoint.
 Example:
 
 ``` bash
-curl http://localhost:8080/v1/jobs/00000000-0000-4000-8000-000000000001
+curl http://localhost:8080/v1/jobs/00000000-0000-4000-8000-000000000001 \
+  -H "Authorization: Bearer $RELAY_API_KEY"
 ```
 
 Possible responses:

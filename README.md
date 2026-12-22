@@ -186,6 +186,18 @@ curl -i http://localhost:8080/healthz
 curl -i http://localhost:8080/readyz
 ```
 
+### Provision a project and API key
+
+Job and management endpoints require a project API key. Set
+`RELAY_BOOTSTRAP_TOKEN` in the API environment (it is empty in
+`.env.example`), start the API, then create a project and its first key as
+shown in [Authentication and API keys](#authentication-and-api-keys).
+Export the key returned once at creation:
+
+``` bash
+export RELAY_API_KEY='rl_live_...'
+```
+
 ### Submit a job
 
 ``` bash

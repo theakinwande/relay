@@ -291,11 +291,16 @@ go test -cover ./...
 
 Integration tests should use an isolated test database. Do not run
 destructive test cleanup against a development or production database.
-PostgreSQL and Redis integration tests run when `RELAY_TEST_DATABASE_URL`
-and/or `RELAY_TEST_REDIS_ADDR` are set:
+Create a disposable database (for example `relay_test`), apply migrations to
+it, and point the test variables at it. PostgreSQL and Redis integration
+tests run when `RELAY_TEST_DATABASE_URL` and/or `RELAY_TEST_REDIS_ADDR` are
+set:
 
 ``` bash
-RELAY_TEST_DATABASE_URL='postgres://relay:relay_dev_password@localhost:5432/relay?sslmode=disable' \
+docker compose exec postgres createdb -U relay relay_test
+DATABASE_URL='postgres://relay:relay_dev_password@localhost:5432/relay_test?sslmode=disable' \
+  make migrate-up
+RELAY_TEST_DATABASE_URL='postgres://relay:relay_dev_password@localhost:5432/relay_test?sslmode=disable' \
 RELAY_TEST_REDIS_ADDR='localhost:6379' \
 go test -race ./...
 ```
