@@ -5,7 +5,9 @@ designed to let applications submit asynchronous work, distribute
 execution across independent workers, recover from failures, and monitor
 job lifecycles.
 
-> Current status: **Phase 5 --- Scheduling and observability (complete).**
+> Current status: **Phase 5 --- Scheduling and observability (complete),
+> with production deployment and security hardening (Stage D) documented
+> and tested.**
 > The API persists jobs and outbox events transactionally in PostgreSQL.
 > A publisher loop sends outbox events to Redis Streams, and a separate
 > worker process consumes them, records attempts, and executes registered
@@ -22,7 +24,12 @@ job lifecycles.
 > standalone scheduler process for UTC cron recurring jobs with
 > duplicate-safe occurrences, Prometheus metrics on separate internal
 > loopback listeners, and request correlation IDs propagated from the API
-> through the outbox, Redis Streams, and worker logs.
+> through the outbox, Redis Streams, and worker logs. Stage D adds strict
+> production configuration validation (secret-safe errors), PostgreSQL TLS
+> verification requirements, Redis TLS with authentication, trusted-proxy
+> client-IP handling, bounded HTTP/metrics timeouts, multi-target non-root
+> container images, hardened production Compose example, and the
+> [Deployment and Security Runbook](docs/DEPLOYMENT.md).
 
 ## Project goals
 
@@ -362,24 +369,35 @@ make tidy           # Tidy Go dependencies
 -   [x] Project schedule quotas and occurrence cleanup with job retention
 -   [x] Safe Redis Stream retention for acknowledged history
 -   [x] PostgreSQL backup, manifest verification, and clean-target restore command (see [Backup and Recovery Runbook](docs/BACKUP_RECOVERY.md))
+-   [x] Strict production configuration validation, secret-safe errors, and TLS requirements documentation
+-   [x] Redis TLS certificate verification and username/password authentication
+-   [x] Trusted-proxy client-IP handling with spoofing protection and tests
+-   [x] Configurable HTTP timeouts, header/body limits, and graceful shutdown audit
+-   [x] Multi-target non-root container images and hardened production Compose example
+-   [x] Deployment and security runbook ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md))
 -   [ ] Dashboard (Phase 6)
 
 ## Development notes
 
-This is an actively developed project. The current API and worker are a
-functional foundation, not a production-ready hosted service. Do not
-expose the local development credentials or deploy the current processes
-publicly without adding TLS, operational safeguards, and production
-secrets management. Prometheus metrics listeners bind to loopback by
-default and should remain on an internal network when deployed; a metrics
-listener that cannot bind its address fails process startup. Cron
-schedules are UTC-only and coalesce missed intervals rather than
-backfilling them.
+This is an actively developed project. Local development defaults (Compose
+credentials, `sslmode=disable`, plain Redis) are for local use only. The
+application enforces strict production configuration validation, requires
+verified PostgreSQL TLS and Redis TLS with authentication in
+`APP_ENV=production`/`staging`, supports trusted-proxy client-IP handling,
+and ships non-root hardened images plus a production Compose example. A
+reverse proxy still terminates client TLS; Relay does not serve public HTTPS
+itself and does not bundle a reverse proxy. Prometheus metrics listeners bind
+to loopback by default and must remain on an internal network; a metrics
+listener that cannot bind its address fails process startup. Cron schedules
+are UTC-only and coalesce missed intervals rather than backfilling them. See
+the [Deployment and Security Runbook](docs/DEPLOYMENT.md) before deploying.
 
-Read [Development Guide](docs/DEVELOPMENT.md) before contributing and
-[Roadmap](docs/ROADMAP.md) for the planned implementation sequence. For
-PostgreSQL backup, verification, clean-target restore, Redis recovery, and
-disaster-recovery procedures, see
+Read [Development Guide](docs/DEVELOPMENT.md) before contributing,
+[Deployment and Security](docs/DEPLOYMENT.md) for production topology,
+TLS/secrets, container hardening, trusted proxies, health checks, rollback,
+and deployment procedures, and [Roadmap](docs/ROADMAP.md) for the planned
+implementation sequence. For PostgreSQL backup, verification, clean-target
+restore, Redis recovery, and disaster-recovery procedures, see
 [Backup and Recovery](docs/BACKUP_RECOVERY.md). The implemented backup
 workflow is daily backup-only (custom-format `pg_dump` plus manifest and
 checksum); it is not point-in-time recovery. GitHub

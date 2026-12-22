@@ -453,31 +453,62 @@ worker processes.
 
 Current controls:
 
--   Enforce a 1 MiB request body limit on job and schedule creation/update.
+-   Strict startup configuration validation with secret-safe error messages;
+    `APP_ENV=production`/`staging` require verified PostgreSQL TLS
+    (`sslmode=verify-ca`/`verify-full`), Redis TLS plus password/ACL
+    authentication, and non-wildcard internal metrics listeners. Local
+    development keeps safe defaults (including `sslmode=disable` and plain
+    loopback Redis) and loads `.env` only when `APP_ENV` is unset or
+    `development`.
+-   Redis transport supports verified TLS (custom CA/optional client
+    certificate/server-name override, TLS 1.2+, no insecure skip-verify) and
+    optional ACL username plus password auth; credentials are never logged.
+-   Client-IP resolution honors `X-Forwarded-For`/`X-Real-IP` only when the
+    direct peer is in configured `TRUSTED_PROXIES`; right-to-left parsing
+    rejects spoofed headers from direct clients/untrusted proxies, malformed
+    headers fall back to the peer, IPv4/IPv6 are canonicalized, and rate-limit
+    buckets remain bounded.
+-   Enforce a 1 MiB request body limit and configurable request header/read/
+    write/idle timeouts on job, queue, schedule, and auth endpoints.
 -   Validate queue and task identifiers, payload JSON, and enum ranges.
 -   Structured logs include request, correlation, job, queue, attempt, and
-    worker identifiers where available and do not log full job payloads by
-    default.
+    worker identifiers where available and do not log full job payloads,
+    credentials, or tokens by default.
 -   Database errors are not exposed to API clients.
 -   Bearer API-key authentication (SHA-256 hashed keys, revocation,
     rotation), project-scoped authorization enforced in PostgreSQL
-    queries, and bootstrap-token-only admin provisioning.
--   Redis-backed per-IP/per-project rate limiting and PostgreSQL-enforced
-    project quotas for active jobs, queues, API keys, and schedules.
--   Prometheus metrics listeners bind to loopback by default (`127.0.0.1`)
-    and use bounded label values only (normalized HTTP method, status
-    class).
+    queries, and bootstrap-token-only admin provisioning (constant-time
+    comparison).
+-   Redis-backed per-IP/per-project rate limiting (fails open on Redis outage,
+    PostgreSQL quotas remain authoritative) and PostgreSQL-enforced project
+    quotas for active jobs, queues, API keys, and schedules.
+-   Prometheus metrics listeners bind to loopback by default (`127.0.0.1`),
+    reject wildcard binds in production/staging, and use bounded label values
+    only (normalized HTTP method, status class).
 -   Invalid client-supplied `X-Request-ID` values are not persisted;
     correlation IDs are limited to 128 printable ASCII characters.
+-   `GET /healthz` is a dependency-free liveness check; `GET /readyz` checks
+    PostgreSQL readiness with a bounded timeout and returns generic `503 NOT
+    READY` without internal error details.
+-   Graceful shutdown honors `SHUTDOWN_TIMEOUT`; API closes database/Redis
+    clients and metrics listeners, worker drains/cancels in-flight handlers
+    without acknowledging before durable outcome persistence, and scheduler
+    stops between/through transaction rollback safely.
+-   Multi-target non-root container images run with explicit exec entrypoints;
+    the hardened production Compose example uses read-only root filesystems,
+    dropped capabilities, `no-new-privileges`, resource limits, restart
+    policies, private PostgreSQL/Redis networks, loopback-only API publishing,
+    and no privileged containers or Docker socket mounts. See
+    [Deployment and Security](DEPLOYMENT.md).
 
-Planned security controls:
+Planned security controls / operator responsibilities:
 
 -   Per-key scopes beyond project membership (all keys in a project are
     equally privileged today).
--   Use TLS and managed secrets in hosted environments.
-
-The API still has no TLS termination and must sit behind TLS in hosted
-environments.
+-   TLS termination for public client traffic is provided by an operator
+    reverse proxy; Relay does not serve HTTPS itself. Provision/manage
+    PostgreSQL/Redis TLS server certificates, reverse-proxy configuration,
+    secret stores, and network firewalls in the deployment environment.
 
 ## 10. Observability
 
@@ -534,6 +565,16 @@ Implemented metrics:
 Metric labels are deliberately bounded and never include job IDs,
 correlation IDs, request IDs, arbitrary project IDs, queue/task names, or
 unrestricted client strings.
+
+### Production deployment topology
+
+The API is the only public application port. It runs behind an operator TLS
+reverse proxy; PostgreSQL, Redis, worker/scheduler, and metrics listeners stay
+on private networks. Production uses TLS for PostgreSQL and Redis transport,
+injected secrets, non-root read-only containers, and the strict configuration
+validation described above. See
+[Deployment and Security](DEPLOYMENT.md) for topology, procedures, rollback,
+and invariants, and [Backup and Recovery](BACKUP_RECOVERY.md) for backup/restore.
 
 ## 11. Architecture evolution
 

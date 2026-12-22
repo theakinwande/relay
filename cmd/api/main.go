@@ -51,7 +51,22 @@ func run(logger *slog.Logger) error {
 	repo := jobs.NewRepositoryWithQuotas(pool, jobs.Quotas{MaxActiveJobs: cfg.QuotaMaxActiveJobs, MaxQueues: cfg.QuotaMaxQueues})
 	authRepo := auth.NewRepositoryWithQuotas(pool, cfg.QuotaMaxAPIKeys)
 	scheduleRepo := schedule.NewRepositoryWithQuotas(pool, repo, schedule.Quotas{MaxSchedules: cfg.QuotaMaxSchedules})
-	limiter := queue.NewClient(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	limiter, err := queue.NewClient(queue.ClientOptions{
+		Addr:     cfg.RedisAddr,
+		Username: cfg.RedisUsername,
+		Password: cfg.RedisPassword,
+		DB:       cfg.RedisDB,
+		TLS: queue.TLSConfig{
+			Enabled:    cfg.RedisTLSEnabled,
+			CAFile:     cfg.RedisTLSCAFile,
+			CertFile:   cfg.RedisTLSCertFile,
+			KeyFile:    cfg.RedisTLSKeyFile,
+			ServerName: cfg.RedisTLSServerName,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create redis client: %w", err)
+	}
 	defer func() { _ = limiter.Close() }()
 
 	sources := observability.DBSources(pool)
@@ -76,16 +91,18 @@ func run(logger *slog.Logger) error {
 		relayhttp.WithKeyManager(authRepo),
 		relayhttp.WithSchedules(scheduleRepo),
 		relayhttp.WithRateLimiter(limiter, cfg.RateLimitRequests, cfg.RateLimitWindow),
+		relayhttp.WithTrustedProxies(cfg.TrustedProxies),
 		relayhttp.WithMetrics(metrics),
 	)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		ReadHeaderTimeout: cfg.HTTPReadHeaderTimeout,
+		ReadTimeout:       cfg.HTTPReadTimeout,
+		WriteTimeout:      cfg.HTTPWriteTimeout,
+		IdleTimeout:       cfg.HTTPIdleTimeout,
+		MaxHeaderBytes:    cfg.HTTPMaxHeaderBytes,
 	}
 
 	errCh := make(chan error, 1)

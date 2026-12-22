@@ -1,3 +1,7 @@
+# Local development infrastructure only. This file publishes development
+# credentials and host-bound ports for `go run` workflows; do not use it as a
+# production deployment. Production hardening and private networking are shown
+# in docker-compose.prod.yml and docs/DEPLOYMENT.md.
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,7 +11,7 @@ services:
       POSTGRES_PASSWORD: relay_dev_password
       POSTGRES_DB: relay
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - relay_postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -20,7 +24,7 @@ services:
     image: redis:7-alpine
     container_name: relay-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - relay_redis_data:/data
     healthcheck:

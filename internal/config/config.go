@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -17,8 +18,15 @@ type Config struct {
 	AppPort                 int
 	DatabaseURL             string
 	RedisAddr               string
+	RedisUsername           string
 	RedisPassword           string
 	RedisDB                 int
+	RedisTLSEnabled         bool
+	RedisTLSCAFile          string
+	RedisTLSCertFile        string
+	RedisTLSKeyFile         string
+	RedisTLSServerName      string
+	TrustedProxies          []netip.Prefix
 	BootstrapToken          string
 	RateLimitRequests       int
 	RateLimitWindow         time.Duration
@@ -53,10 +61,27 @@ type Config struct {
 	CleanupInterval         time.Duration
 	CleanupBatchSize        int
 	OutboxPollInterval      time.Duration
+
+	HTTPReadHeaderTimeout time.Duration
+	HTTPReadTimeout       time.Duration
+	HTTPWriteTimeout      time.Duration
+	HTTPIdleTimeout       time.Duration
+	HTTPMaxHeaderBytes    int
 }
 
 func (c Config) Addr() string {
 	return ":" + strconv.Itoa(c.AppPort)
+}
+
+func (c Config) isStrictEnv() bool {
+	return c.AppEnv == "production" || c.AppEnv == "staging"
+}
+
+func lookupString(lookup func(string) (string, bool), key string) string {
+	if val, ok := lookup(key); ok {
+		return val
+	}
+	return ""
 }
 
 func Load() (Config, error) {
@@ -116,13 +141,42 @@ func loadFrom(dotEnvPath string) (Config, error) {
 		CleanupInterval:         time.Hour,
 		CleanupBatchSize:        100,
 		OutboxPollInterval:      500 * time.Millisecond,
+		HTTPReadHeaderTimeout:   5 * time.Second,
+		HTTPReadTimeout:         15 * time.Second,
+		HTTPWriteTimeout:        15 * time.Second,
+		HTTPIdleTimeout:         60 * time.Second,
+		HTTPMaxHeaderBytes:      1 << 20,
 	}
 
 	if val, ok := lookup("DATABASE_URL"); ok {
 		cfg.DatabaseURL = strings.TrimSpace(val)
 	}
+	if val, ok := lookup("REDIS_USERNAME"); ok {
+		cfg.RedisUsername = strings.TrimSpace(val)
+	}
 	if val, ok := lookup("REDIS_PASSWORD"); ok {
 		cfg.RedisPassword = val
+	}
+	cfg.RedisTLSCAFile = strings.TrimSpace(lookupString(lookup, "REDIS_TLS_CA_FILE"))
+	cfg.RedisTLSCertFile = strings.TrimSpace(lookupString(lookup, "REDIS_TLS_CERT_FILE"))
+	cfg.RedisTLSKeyFile = strings.TrimSpace(lookupString(lookup, "REDIS_TLS_KEY_FILE"))
+	cfg.RedisTLSServerName = strings.TrimSpace(lookupString(lookup, "REDIS_TLS_SERVER_NAME"))
+	if raw, ok := lookup("REDIS_TLS_ENABLED"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		enabled, err := strconv.ParseBool(trimmed)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid REDIS_TLS_ENABLED %q: must be a boolean", trimmed))
+		} else {
+			cfg.RedisTLSEnabled = enabled
+		}
+	}
+	if raw, ok := lookup("TRUSTED_PROXIES"); ok {
+		proxies, err := parseTrustedProxies(raw)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			cfg.TrustedProxies = proxies
+		}
 	}
 	if val, ok := lookup("RELAY_BOOTSTRAP_TOKEN"); ok {
 		cfg.BootstrapToken = strings.TrimSpace(val)
@@ -149,10 +203,43 @@ func loadFrom(dotEnvPath string) (Config, error) {
 
 	if cfg.DatabaseURL == "" {
 		errs = append(errs, errors.New("DATABASE_URL is required"))
-	} else {
-		parsed, err := url.Parse(cfg.DatabaseURL)
-		if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Host == "" {
-			errs = append(errs, errors.New("invalid DATABASE_URL: must be a postgres:// or postgresql:// URL with a host"))
+	} else if err := validateDatabaseURL(cfg.DatabaseURL, cfg.isStrictEnv()); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := validateRedisAddr(cfg.RedisAddr); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_USERNAME", cfg.RedisUsername); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_PASSWORD", cfg.RedisPassword); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_TLS_CA_FILE", cfg.RedisTLSCAFile); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_TLS_CERT_FILE", cfg.RedisTLSCertFile); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_TLS_KEY_FILE", cfg.RedisTLSKeyFile); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateNoControlChars("REDIS_TLS_SERVER_NAME", cfg.RedisTLSServerName); err != nil {
+		errs = append(errs, err)
+	}
+	if (cfg.RedisTLSCertFile == "") != (cfg.RedisTLSKeyFile == "") {
+		errs = append(errs, errors.New("REDIS_TLS_CERT_FILE and REDIS_TLS_KEY_FILE must be set together"))
+	}
+	if !cfg.RedisTLSEnabled && (cfg.RedisTLSCAFile != "" || cfg.RedisTLSCertFile != "" || cfg.RedisTLSKeyFile != "" || cfg.RedisTLSServerName != "") {
+		errs = append(errs, errors.New("REDIS_TLS_* settings require REDIS_TLS_ENABLED=true"))
+	}
+	if cfg.isStrictEnv() {
+		if !cfg.RedisTLSEnabled {
+			errs = append(errs, errors.New("REDIS_TLS_ENABLED must be true in production and staging"))
+		}
+		if cfg.RedisPassword == "" {
+			errs = append(errs, errors.New("REDIS_PASSWORD is required in production and staging"))
 		}
 	}
 
@@ -206,6 +293,10 @@ func loadFrom(dotEnvPath string) (Config, error) {
 	durationSetting("WORKER_RETRY_BASE_DELAY", &cfg.WorkerRetryBaseDelay)
 	durationSetting("WORKER_RETRY_MAX_DELAY", &cfg.WorkerRetryMaxDelay)
 	durationSetting("OUTBOX_POLL_INTERVAL", &cfg.OutboxPollInterval)
+	durationSetting("HTTP_READ_HEADER_TIMEOUT", &cfg.HTTPReadHeaderTimeout)
+	durationSetting("HTTP_READ_TIMEOUT", &cfg.HTTPReadTimeout)
+	durationSetting("HTTP_WRITE_TIMEOUT", &cfg.HTTPWriteTimeout)
+	durationSetting("HTTP_IDLE_TIMEOUT", &cfg.HTTPIdleTimeout)
 
 	if cfg.WorkerVisibilityTimeout <= cfg.WorkerHandlerTimeout {
 		errs = append(errs, errors.New("WORKER_VISIBILITY_TIMEOUT must be greater than WORKER_HANDLER_TIMEOUT"))
@@ -263,6 +354,7 @@ func loadFrom(dotEnvPath string) (Config, error) {
 	intSetting("QUOTA_MAX_QUEUES", &cfg.QuotaMaxQueues, 0, 1000000)
 	intSetting("QUOTA_MAX_API_KEYS", &cfg.QuotaMaxAPIKeys, 0, 1000000)
 	intSetting("QUOTA_MAX_SCHEDULES", &cfg.QuotaMaxSchedules, 0, 1000000)
+	intSetting("HTTP_MAX_HEADER_BYTES", &cfg.HTTPMaxHeaderBytes, 4096, 1<<20)
 
 	durationSetting("RATE_LIMIT_WINDOW", &cfg.RateLimitWindow)
 	durationSetting("SCHEDULER_POLL_INTERVAL", &cfg.SchedulerPollInterval)
@@ -304,7 +396,7 @@ func loadFrom(dotEnvPath string) (Config, error) {
 		{"WORKER_METRICS_ADDR", cfg.WorkerMetricsAddr},
 		{"SCHEDULER_METRICS_ADDR", cfg.SchedulerMetricsAddr},
 	} {
-		if err := validateListenAddr(item.key, item.value); err != nil {
+		if err := validateListenAddr(item.key, item.value, cfg.isStrictEnv()); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -326,12 +418,13 @@ func loadFrom(dotEnvPath string) (Config, error) {
 // validateListenAddr validates an optional listener address. An empty value
 // disables the listener; otherwise the address must be a host:port pair with a
 // numeric port. A host may be empty (all interfaces), but the defaults bind to
-// loopback so metrics are not exposed publicly by default.
-func validateListenAddr(key, raw string) error {
+// loopback so metrics are not exposed publicly by default. In production and
+// staging, wildcard listeners are rejected so metrics stay private.
+func validateListenAddr(key, raw string, requireBoundHost bool) error {
 	if raw == "" {
 		return nil
 	}
-	_, portText, err := net.SplitHostPort(raw)
+	host, portText, err := net.SplitHostPort(raw)
 	if err != nil {
 		return fmt.Errorf("invalid %s %q: must be host:port", key, raw)
 	}
@@ -339,7 +432,105 @@ func validateListenAddr(key, raw string) error {
 	if err != nil || port < 1 || port > 65535 {
 		return fmt.Errorf("invalid %s %q: port must be between 1 and 65535", key, raw)
 	}
+	if requireBoundHost {
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("invalid %s %q: wildcard bind address is not allowed in production and staging", key, raw)
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.IsUnspecified() {
+			return fmt.Errorf("invalid %s %q: wildcard bind address is not allowed in production and staging", key, raw)
+		}
+	}
 	return nil
+}
+
+func validateDatabaseURL(raw string, requireTLS bool) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Host == "" {
+		return errors.New("invalid DATABASE_URL: must be a postgres:// or postgresql:// URL with a host")
+	}
+	query := parsed.Query()
+	modes := query["sslmode"]
+	if len(modes) > 1 {
+		return errors.New("invalid DATABASE_URL: sslmode must be specified at most once")
+	}
+	mode := ""
+	if len(modes) == 1 {
+		mode = strings.TrimSpace(modes[0])
+		switch mode {
+		case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+		default:
+			return errors.New("invalid DATABASE_URL: sslmode must be one of disable, allow, prefer, require, verify-ca, verify-full")
+		}
+	}
+	if query.Get("sslcert") != "" && query.Get("sslkey") == "" || query.Get("sslcert") == "" && query.Get("sslkey") != "" {
+		return errors.New("invalid DATABASE_URL: sslcert and sslkey must be set together")
+	}
+	for _, name := range []string{"sslmode", "sslrootcert", "sslcert", "sslkey", "sslpassword"} {
+		for _, value := range query[name] {
+			if strings.ContainsAny(value, "\x00\r\n") {
+				return errors.New("invalid DATABASE_URL: TLS parameters must not contain control characters")
+			}
+		}
+	}
+	if requireTLS && mode != "verify-ca" && mode != "verify-full" {
+		return errors.New("invalid DATABASE_URL: production and staging require sslmode=verify-ca or sslmode=verify-full")
+	}
+	return nil
+}
+
+func validateRedisAddr(raw string) error {
+	host, portText, err := net.SplitHostPort(raw)
+	if err != nil || strings.TrimSpace(host) == "" || strings.ContainsAny(host, " \t\r\n\x00") {
+		return errors.New("invalid REDIS_ADDR: must be host:port with a non-empty host")
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("invalid REDIS_ADDR: port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func validateNoControlChars(name, value string) error {
+	if strings.ContainsAny(value, "\x00\r\n") {
+		return fmt.Errorf("invalid %s: must not contain control characters", name)
+	}
+	return nil
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return nil, errors.New("invalid TRUSTED_PROXIES: empty entry")
+		}
+		if strings.Contains(token, "/") {
+			prefix, err := netip.ParsePrefix(token)
+			if err != nil || prefix.Addr().Zone() != "" {
+				return nil, fmt.Errorf("invalid TRUSTED_PROXIES entry %q: must be an IP address or CIDR", token)
+			}
+			if prefix.Addr().Is4In6() {
+				if prefix.Bits() < 96 {
+					return nil, fmt.Errorf("invalid TRUSTED_PROXIES entry %q: IPv4-mapped prefix is broader than /96", token)
+				}
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(token)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("invalid TRUSTED_PROXIES entry %q: must be an IP address or CIDR", token)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
 }
 
 func lookupOrDefault(lookup func(string) (string, bool), key, fallback string) string {

@@ -88,9 +88,12 @@ and durable API.
 -   [ ] Live job updates
 -   [ ] Job detail and attempt history
 -   [ ] Queue and worker views
--   [ ] Docker Compose application profile
--   [ ] CI pipeline
--   [ ] Production configuration and secrets handling
+-   [ ] Docker Compose application profile (hardened production example exists in `docker-compose.prod.yml`; not a full app-profile workflow)
+-   [x] CI pipeline
+-   [x] Production configuration and secrets handling
+-   [x] Hardened multi-target container images and production Compose example
+-   [x] PostgreSQL/Redis TLS and trusted-proxy client-IP handling
+-   [x] Deployment and security runbook (`docs/DEPLOYMENT.md`)
 -   [ ] Cloud deployment
 -   [ ] Load, failure, and recovery testing
 

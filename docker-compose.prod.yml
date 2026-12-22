@@ -1,0 +1,287 @@
+# Hardened production topology example. This file intentionally has no
+# development credentials, publishes only the API on loopback for a TLS
+# terminating reverse proxy, and keeps PostgreSQL, Redis, and metrics off
+# public networks. Provide values through a protected environment file or
+# secret injection mechanism; see docs/DEPLOYMENT.md.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/certs/server.crt
+      - -c
+      - ssl_key_file=/run/certs/server.key
+      - -c
+      - ssl_ca_file=/run/certs/ca.crt
+    volumes:
+      - relay_postgres_data:/var/lib/postgresql/data
+      - ${POSTGRES_TLS_DIR:?set POSTGRES_TLS_DIR}:/run/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - relay_backend
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /data
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        exec redis-server
+        --port 0
+        --tls-port 6379
+        --tls-cert-file /run/certs/server.crt
+        --tls-key-file /run/certs/server.key
+        --tls-ca-cert-file /run/certs/ca.crt
+        --tls-auth-clients no
+        --save ""
+        --appendonly no
+        --requirepass "$$REDIS_PASSWORD"
+    volumes:
+      - ${REDIS_TLS_DIR:?set REDIS_TLS_DIR}:/run/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --tls --cacert /run/certs/ca.crt -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - relay_backend
+
+  api:
+    build:
+      context: .
+      target: api
+    image: relay-api:${RELAY_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      APP_ENV: production
+      APP_PORT: "8080"
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL with sslmode=verify-full}
+      REDIS_ADDR: redis:6379
+      REDIS_USERNAME: ${REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_TLS_ENABLED: "true"
+      REDIS_TLS_CA_FILE: /run/certs/redis-ca.crt
+      REDIS_TLS_SERVER_NAME: ${REDIS_TLS_SERVER_NAME:-redis}
+      RELAY_BOOTSTRAP_TOKEN: ${RELAY_BOOTSTRAP_TOKEN:?set RELAY_BOOTSTRAP_TOKEN}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:?set TRUSTED_PROXIES}
+      HTTP_READ_HEADER_TIMEOUT: ${HTTP_READ_HEADER_TIMEOUT:-5s}
+      HTTP_READ_TIMEOUT: ${HTTP_READ_TIMEOUT:-15s}
+      HTTP_WRITE_TIMEOUT: ${HTTP_WRITE_TIMEOUT:-15s}
+      HTTP_IDLE_TIMEOUT: ${HTTP_IDLE_TIMEOUT:-60s}
+      HTTP_MAX_HEADER_BYTES: ${HTTP_MAX_HEADER_BYTES:-1048576}
+      RATE_LIMIT_REQUESTS_PER_WINDOW: ${RATE_LIMIT_REQUESTS_PER_WINDOW:-600}
+      RATE_LIMIT_WINDOW: ${RATE_LIMIT_WINDOW:-1m}
+      QUOTA_MAX_ACTIVE_JOBS: ${QUOTA_MAX_ACTIVE_JOBS:-0}
+      QUOTA_MAX_QUEUES: ${QUOTA_MAX_QUEUES:-0}
+      QUOTA_MAX_API_KEYS: ${QUOTA_MAX_API_KEYS:-0}
+      QUOTA_MAX_SCHEDULES: ${QUOTA_MAX_SCHEDULES:-0}
+      METRICS_ADDR: 127.0.0.1:9090
+      WORKER_METRICS_ADDR: ""
+      SCHEDULER_METRICS_ADDR: ""
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-15s}
+    volumes:
+      - ${POSTGRES_CA_FILE:?set POSTGRES_CA_FILE}:/run/certs/postgres-ca.crt:ro
+      - ${REDIS_CA_FILE:?set REDIS_CA_FILE}:/run/certs/redis-ca.crt:ro
+    ports:
+      - "127.0.0.1:${RELAY_API_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    networks:
+      - relay_backend
+
+  worker:
+    build:
+      context: .
+      target: worker
+    image: relay-worker:${RELAY_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    environment:
+      APP_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL with sslmode=verify-full}
+      REDIS_ADDR: redis:6379
+      REDIS_USERNAME: ${REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_TLS_ENABLED: "true"
+      REDIS_TLS_CA_FILE: /run/certs/redis-ca.crt
+      REDIS_TLS_SERVER_NAME: ${REDIS_TLS_SERVER_NAME:-redis}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-15s}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_HANDLER_TIMEOUT: ${WORKER_HANDLER_TIMEOUT:-30s}
+      WORKER_VISIBILITY_TIMEOUT: ${WORKER_VISIBILITY_TIMEOUT:-60s}
+      WORKER_HEARTBEAT_INTERVAL: ${WORKER_HEARTBEAT_INTERVAL:-10s}
+      WORKER_RECOVERY_INTERVAL: ${WORKER_RECOVERY_INTERVAL:-5s}
+      WORKER_RETRY_BASE_DELAY: ${WORKER_RETRY_BASE_DELAY:-1s}
+      WORKER_RETRY_MAX_DELAY: ${WORKER_RETRY_MAX_DELAY:-5m}
+      WORKER_RETRY_JITTER: ${WORKER_RETRY_JITTER:-0.2}
+      RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-30s}
+      RECONCILE_STALE_AFTER: ${RECONCILE_STALE_AFTER:-5m}
+      RECONCILE_BATCH_SIZE: ${RECONCILE_BATCH_SIZE:-100}
+      RETENTION_COMPLETED: ${RETENTION_COMPLETED:-168h}
+      RETENTION_FAILED: ${RETENTION_FAILED:-720h}
+      RETENTION_DEAD: ${RETENTION_DEAD:-720h}
+      RETENTION_CANCELED: ${RETENTION_CANCELED:-168h}
+      CLEANUP_INTERVAL: ${CLEANUP_INTERVAL:-1h}
+      CLEANUP_BATCH_SIZE: ${CLEANUP_BATCH_SIZE:-100}
+      OUTBOX_POLL_INTERVAL: ${OUTBOX_POLL_INTERVAL:-500ms}
+      REDIS_STREAM_RETENTION_ENABLED: ${REDIS_STREAM_RETENTION_ENABLED:-true}
+      REDIS_STREAM_RETENTION_INTERVAL: ${REDIS_STREAM_RETENTION_INTERVAL:-5m}
+      REDIS_STREAM_RETENTION_MIN_AGE: ${REDIS_STREAM_RETENTION_MIN_AGE:-1h}
+      REDIS_STREAM_RETENTION_MAX_BATCH_SIZE: ${REDIS_STREAM_RETENTION_MAX_BATCH_SIZE:-1000}
+      METRICS_ADDR: ""
+      WORKER_METRICS_ADDR: 127.0.0.1:9091
+      SCHEDULER_METRICS_ADDR: ""
+    volumes:
+      - ${POSTGRES_CA_FILE:?set POSTGRES_CA_FILE}:/run/certs/postgres-ca.crt:ro
+      - ${REDIS_CA_FILE:?set REDIS_CA_FILE}:/run/certs/redis-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - relay_backend
+
+  scheduler:
+    build:
+      context: .
+      target: scheduler
+    image: relay-scheduler:${RELAY_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      APP_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL with sslmode=verify-full}
+      REDIS_ADDR: redis:6379
+      REDIS_USERNAME: ${REDIS_USERNAME:-}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_TLS_ENABLED: "true"
+      REDIS_TLS_CA_FILE: /run/certs/redis-ca.crt
+      REDIS_TLS_SERVER_NAME: ${REDIS_TLS_SERVER_NAME:-redis}
+      SCHEDULER_POLL_INTERVAL: ${SCHEDULER_POLL_INTERVAL:-5s}
+      QUOTA_MAX_ACTIVE_JOBS: ${QUOTA_MAX_ACTIVE_JOBS:-0}
+      QUOTA_MAX_QUEUES: ${QUOTA_MAX_QUEUES:-0}
+      QUOTA_MAX_SCHEDULES: ${QUOTA_MAX_SCHEDULES:-0}
+      METRICS_ADDR: ""
+      WORKER_METRICS_ADDR: ""
+      SCHEDULER_METRICS_ADDR: 127.0.0.1:9092
+    volumes:
+      - ${POSTGRES_CA_FILE:?set POSTGRES_CA_FILE}:/run/certs/postgres-ca.crt:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - relay_backend
+
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      target: backup
+    image: relay-backup:${RELAY_IMAGE_TAG:-latest}
+    restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL with sslmode=verify-full}
+      BACKUP_DIR: /backups
+    volumes:
+      - ${POSTGRES_CA_FILE:?set POSTGRES_CA_FILE}:/run/certs/postgres-ca.crt:ro
+      - ${BACKUP_HOST_DIR:?set BACKUP_HOST_DIR}:/backups
+    command: ["backup"]
+    networks:
+      - relay_backend
+
+volumes:
+  relay_postgres_data:
+
+networks:
+  relay_backend:
+    driver: bridge

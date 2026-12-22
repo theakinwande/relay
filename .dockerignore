@@ -1,11 +1,40 @@
+# Version control and local metadata
 .git
 .gitignore
+.github/
+.vscode/
+.idea/
+.DS_Store
+
+# Environment files, credentials, and TLS material must never enter context
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# Local artifacts, backups, and databases
 bin/
+*.test
+*.out
+coverage.out
+coverage.html
+*.log
+*.dump
+*.backup
+backups/
+backup/
+data/
+
+# Not needed to build the runtime images
 docs/
+sdk/
 tests/
 *.md
-*.test
-coverage.out
+Makefile
+docker-compose*.yml
+**/*_test.go

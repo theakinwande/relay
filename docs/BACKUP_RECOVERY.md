@@ -57,12 +57,17 @@ scheduler:
 
 ``` bash
 make build-backup
-export DATABASE_URL='postgres://relay:<password>@localhost:5432/relay?sslmode=disable'
+export DATABASE_URL='postgres://relay:<password>@localhost:5432/relay?sslmode=disable' # local development only
 export BACKUP_DIR='/var/backups/relay'
 mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 bin/relay-backup backup
 ```
+
+For staging/production use verified TLS, for example
+`?sslmode=verify-full&sslrootcert=/run/certs/postgres-ca.crt`; never use
+`sslmode=disable` outside local development. See
+[Deployment and Security](DEPLOYMENT.md) for TLS/secret handling.
 
 `relay-backup backup` reads:
 
@@ -179,7 +184,7 @@ drops, cleans, or overwrites a database and refuses a non-empty target
     `RESTORE_DATABASE_URL`.
 
     ``` bash
-    export RESTORE_DATABASE_URL='postgres://relay:<password>@db-host:5432/relay_restored?sslmode=require'
+    export RESTORE_DATABASE_URL='postgres://relay:<password>@db-host:5432/relay_restored?sslmode=verify-full&sslrootcert=/run/certs/postgres-ca.crt'
     export RESTORE_DATABASE_NAME='relay_restored'
     bin/relay-backup restore \
       /var/backups/relay/relay-<timestamp>.dump.manifest.json

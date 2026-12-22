@@ -2,8 +2,12 @@ package queue
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -27,12 +31,81 @@ type Client struct {
 	group  string
 }
 
-func NewClient(addr, password string, db int) *Client {
-	return newClient(redis.NewClient(&redis.Options{
-		Addr:     addr,
-		Password: password,
-		DB:       db,
-	}), StreamName, GroupName)
+// TLSConfig configures verified TLS for Redis connections. When enabled, the
+// system trust store is used unless CAFile is set, and certificate
+// verification is always performed (there is no insecure skip-verify mode).
+type TLSConfig struct {
+	Enabled    bool
+	CAFile     string
+	CertFile   string
+	KeyFile    string
+	ServerName string
+}
+
+// ClientOptions configures a Redis transport client.
+type ClientOptions struct {
+	Addr     string
+	Username string
+	Password string
+	DB       int
+	TLS      TLSConfig
+}
+
+// NewClient builds a Redis client, loading TLS material when configured.
+// Passwords are placed only in the Redis AUTH handshake, never in errors.
+func NewClient(opts ClientOptions) (*Client, error) {
+	redisOpts := &redis.Options{
+		Addr:     opts.Addr,
+		Username: opts.Username,
+		Password: opts.Password,
+		DB:       opts.DB,
+	}
+	tlsConfig, err := buildTLSConfig(opts.TLS, opts.Addr)
+	if err != nil {
+		return nil, err
+	}
+	redisOpts.TLSConfig = tlsConfig
+	return newClient(redis.NewClient(redisOpts), StreamName, GroupName), nil
+}
+
+func buildTLSConfig(cfg TLSConfig, addr string) (*tls.Config, error) {
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	serverName := cfg.ServerName
+	if serverName == "" {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, errors.New("redis TLS requires a valid server name or host:port address")
+		}
+		serverName = host
+	}
+	tlsConfig := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+	}
+	if cfg.CAFile != "" {
+		caPEM, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("read REDIS_TLS_CA_FILE: %w", err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("REDIS_TLS_CA_FILE does not contain a valid PEM certificate")
+		}
+		tlsConfig.RootCAs = roots
+	}
+	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
+		return nil, errors.New("REDIS_TLS_CERT_FILE and REDIS_TLS_KEY_FILE must be set together")
+	}
+	if cfg.CertFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("load Redis client certificate/key: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	return tlsConfig, nil
 }
 
 func newClient(rdb *redis.Client, stream, group string) *Client {

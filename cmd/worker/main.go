@@ -49,7 +49,22 @@ func run(logger *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	q := queue.NewClient(cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB)
+	q, err := queue.NewClient(queue.ClientOptions{
+		Addr:     cfg.RedisAddr,
+		Username: cfg.RedisUsername,
+		Password: cfg.RedisPassword,
+		DB:       cfg.RedisDB,
+		TLS: queue.TLSConfig{
+			Enabled:    cfg.RedisTLSEnabled,
+			CAFile:     cfg.RedisTLSCAFile,
+			CertFile:   cfg.RedisTLSCertFile,
+			KeyFile:    cfg.RedisTLSKeyFile,
+			ServerName: cfg.RedisTLSServerName,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("create redis client: %w", err)
+	}
 	defer func() {
 		_ = q.Close()
 	}()

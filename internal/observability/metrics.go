@@ -428,6 +428,10 @@ func StartServer(addr string, m *Metrics, logger *slog.Logger) (*http.Server, er
 		Addr:              addr,
 		Handler:           m.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 	go func() {
 		logger.Info("metrics server starting", "addr", ln.Addr().String())

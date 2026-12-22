@@ -52,6 +52,13 @@ verification; register application handlers in `cmd/worker/main.go`.
 
 The local `.env` file is loaded when `APP_ENV` is unset or `development`.
 Environment variables supplied by the process environment take precedence.
+`APP_ENV=production` and `staging` disable `.env` loading and enforce strict
+validation: verified PostgreSQL TLS (`sslmode=verify-ca`/`verify-full`),
+Redis TLS and password authentication, non-wildcard metrics listeners, and
+valid trusted-proxy CIDRs. Local development defaults remain in
+`.env.example`; see [Deployment and Security](DEPLOYMENT.md) for TLS,
+secrets, trusted proxies, container hardening, health checks, and deployment
+procedures.
 
   -----------------------------------------------------------------------
   Variable                Default                 Description
@@ -61,16 +68,56 @@ Environment variables supplied by the process environment take precedence.
   `APP_PORT`              `8080`                  HTTP listen port
 
   `DATABASE_URL`          None                    PostgreSQL connection
-                                                  URL
+                                                  URL; production/staging
+                                                  require `sslmode=verify-ca`
+                                                  or `verify-full` (with
+                                                  `sslrootcert`/client cert
+                                                  paths as needed)
 
   `REDIS_ADDR`            `localhost:6379`        Redis address used by the
                                                   outbox publisher, queue
                                                   client, and worker
-                                                  heartbeats
+                                                  heartbeats (host:port)
 
-  `REDIS_PASSWORD`        Empty                   Redis password
+  `REDIS_USERNAME`        Empty                   Optional Redis ACL username
+
+  `REDIS_PASSWORD`        Empty                   Redis password/ACL secret;
+                                                  required in production and
+                                                  staging; never logged
 
   `REDIS_DB`              `0`                     Redis logical database
+
+  `REDIS_TLS_ENABLED`     `false`                 Enable verified Redis TLS
+                                                  (TLS 1.2+); must be true in
+                                                  production and staging
+
+  `REDIS_TLS_CA_FILE`     Empty                   Optional private CA bundle for
+                                                  Redis certificate verification
+
+  `REDIS_TLS_CERT_FILE`   Empty                   Optional Redis client
+                                                  certificate (requires key)
+
+  `REDIS_TLS_KEY_FILE`    Empty                   Optional Redis client key
+                                                  (requires certificate)
+
+  `REDIS_TLS_SERVER_NAME` Empty                   Optional TLS server name
+                                                  override for Redis
+
+  `TRUSTED_PROXIES`       Empty                   Comma-separated proxy
+                                                  IPs/CIDRs trusted for
+                                                  `X-Forwarded-For`/`X-Real-IP`;
+                                                  empty trusts no proxy
+
+  `HTTP_READ_HEADER_TIMEOUT` `5s`                  API read-header timeout
+
+  `HTTP_READ_TIMEOUT`     `15s`                   API request read timeout
+
+  `HTTP_WRITE_TIMEOUT`    `15s`                   API response write timeout
+
+  `HTTP_IDLE_TIMEOUT`     `60s`                   API keep-alive idle timeout
+
+  `HTTP_MAX_HEADER_BYTES` `1048576`               API max request header size
+                                                  (4 KiB--1 MiB)
 
   `SHUTDOWN_TIMEOUT`      `10s`                   Graceful shutdown timeout
                                                   for API and worker
@@ -414,7 +461,10 @@ library advisories already fixed upstream.
     (see API docs), then use `Authorization: Bearer <api_key>` for all
     `/v1` calls. The Go SDK is `github.com/theakinwande/relay/sdk`.
 -   Rate limiting is fixed-window in Redis (per IP pre-auth, per project
-    post-auth) and fails open if Redis is unavailable. Rate-limit errors
+    post-auth) and fails open if Redis is unavailable. Forwarded client IP
+    headers are honored only from `TRUSTED_PROXIES` networks; direct clients
+    cannot spoof `X-Forwarded-For`/`X-Real-IP`, malformed headers fall back to
+    the peer address, and IPv4/IPv6 addresses are canonicalized. Rate-limit errors
     return `429` with code `rate_limited`, `Retry-After`, and the
     `X-RateLimit-*` headers. Quotas (active jobs, queues, API keys,
     schedules) return `429` with code `quota_exceeded`; idempotent
@@ -445,12 +495,27 @@ library advisories already fixed upstream.
     `http://127.0.0.1:9090/metrics` (API), `http://127.0.0.1:9091/metrics`
     (worker), and `http://127.0.0.1:9092/metrics` (scheduler). Set the
     matching `*_METRICS_ADDR` to an empty value to disable a listener; a
-    bind failure fails process startup. Each process has its own registry.
+    bind failure fails process startup. Production/staging reject wildcard
+    metrics binds. Each process has its own registry.
     Labels are bounded to normalized HTTP method, status class, and fixed
     metric names; never add job IDs, project IDs, queue/task names, or
     correlation IDs as labels. Scheduler metrics include bounded
     `relay_scheduler_ticks_total{outcome}` (`ok`/`error`) and the
     scrape-time `relay_scheduler_due_schedules` gauge.
+-   API HTTP server timeouts and header limit are configured through
+    `HTTP_READ_HEADER_TIMEOUT`, `HTTP_READ_TIMEOUT`, `HTTP_WRITE_TIMEOUT`,
+    `HTTP_IDLE_TIMEOUT`, and `HTTP_MAX_HEADER_BYTES`; request bodies remain
+    limited to 1 MiB. `GET /healthz` is a dependency-free liveness check and
+    `GET /readyz` checks PostgreSQL with a bounded timeout (503 `NOT READY`
+    on failure). Graceful shutdown uses `SHUTDOWN_TIMEOUT`; worker messages
+    are acknowledged only after durable outcome persistence.
+-   Production/staging startup validates PostgreSQL TLS verification mode,
+    Redis TLS and password, metrics bind privacy, trusted-proxy syntax, and
+    HTTP limits fail-fast; errors do not include secret values. Redis supports
+    verified TLS (`REDIS_TLS_*`) plus ACL username/password auth. Container
+    images are non-root and multi-target with a hardened production Compose
+    example (`docker-compose.prod.yml`); see
+    [Deployment and Security](DEPLOYMENT.md).
 -   Redis Stream retention runs in the worker. It deletes an entry only when
     no existing consumer group can still need it (it is below every group's
     delivery position and is not pending in any group), it is older than

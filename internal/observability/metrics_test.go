@@ -232,6 +232,25 @@ func TestStartServerReturnsBindError(t *testing.T) {
 	}
 }
 
+func TestStartServerSetsTimeoutsAndLimits(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	srv, err := StartServer("127.0.0.1:0", New(Sources{}), logger)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	if srv.ReadHeaderTimeout != 5*time.Second || srv.ReadTimeout != 10*time.Second ||
+		srv.WriteTimeout != 10*time.Second || srv.IdleTimeout != 60*time.Second ||
+		srv.MaxHeaderBytes != 16<<10 {
+		t.Fatalf("metrics server limits = header=%v read=%v write=%v idle=%v maxHeader=%d",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+	}
+}
+
 func TestDBSourcesMetrics(t *testing.T) {
 	dbURL := os.Getenv("RELAY_TEST_DATABASE_URL")
 	if dbURL == "" {

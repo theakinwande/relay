@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,8 +16,20 @@ func clearEnv(t *testing.T) {
 		"APP_PORT",
 		"DATABASE_URL",
 		"REDIS_ADDR",
+		"REDIS_USERNAME",
 		"REDIS_PASSWORD",
 		"REDIS_DB",
+		"REDIS_TLS_ENABLED",
+		"REDIS_TLS_CA_FILE",
+		"REDIS_TLS_CERT_FILE",
+		"REDIS_TLS_KEY_FILE",
+		"REDIS_TLS_SERVER_NAME",
+		"TRUSTED_PROXIES",
+		"HTTP_READ_HEADER_TIMEOUT",
+		"HTTP_READ_TIMEOUT",
+		"HTTP_WRITE_TIMEOUT",
+		"HTTP_IDLE_TIMEOUT",
+		"HTTP_MAX_HEADER_BYTES",
 		"SHUTDOWN_TIMEOUT",
 		"WORKER_CONCURRENCY",
 		"WORKER_HANDLER_TIMEOUT",
@@ -127,6 +140,15 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.SchedulerPollInterval != 5*time.Second {
 		t.Errorf("SchedulerPollInterval = %v, want 5s", cfg.SchedulerPollInterval)
+	}
+	if cfg.HTTPReadHeaderTimeout != 5*time.Second || cfg.HTTPReadTimeout != 15*time.Second ||
+		cfg.HTTPWriteTimeout != 15*time.Second || cfg.HTTPIdleTimeout != 60*time.Second ||
+		cfg.HTTPMaxHeaderBytes != 1<<20 {
+		t.Errorf("HTTP defaults = %v/%v/%v/%v/%d", cfg.HTTPReadHeaderTimeout, cfg.HTTPReadTimeout,
+			cfg.HTTPWriteTimeout, cfg.HTTPIdleTimeout, cfg.HTTPMaxHeaderBytes)
+	}
+	if cfg.RedisTLSEnabled || len(cfg.TrustedProxies) != 0 {
+		t.Errorf("development defaults enabled TLS=%v or trusted proxies=%v", cfg.RedisTLSEnabled, cfg.TrustedProxies)
 	}
 	if !cfg.StreamRetentionEnabled || cfg.StreamRetentionInterval != 5*time.Minute ||
 		cfg.StreamRetentionMinAge != time.Hour || cfg.StreamRetentionMaxBatch != 1000 {
@@ -394,6 +416,116 @@ func TestLoadValidationErrors(t *testing.T) {
 			},
 			wantSub: "invalid REDIS_STREAM_RETENTION_MAX_BATCH_SIZE",
 		},
+		{
+			name: "invalid redis address",
+			env: map[string]string{
+				"REDIS_ADDR":   "redis-without-port",
+				"DATABASE_URL": "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid REDIS_ADDR",
+		},
+		{
+			name: "invalid database sslmode",
+			env: map[string]string{
+				"DATABASE_URL": "postgres://localhost:5432/relay?sslmode=insecure",
+			},
+			wantSub: "invalid DATABASE_URL",
+		},
+		{
+			name: "database cert without key",
+			env: map[string]string{
+				"DATABASE_URL": "postgres://localhost:5432/relay?sslcert=/tmp/client.crt",
+			},
+			wantSub: "sslcert and sslkey must be set together",
+		},
+		{
+			name: "redis TLS settings without enabled",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://localhost:5432/relay",
+				"REDIS_TLS_CA_FILE": "/tmp/ca.crt",
+			},
+			wantSub: "REDIS_TLS_* settings require REDIS_TLS_ENABLED=true",
+		},
+		{
+			name: "redis TLS cert without key",
+			env: map[string]string{
+				"DATABASE_URL":        "postgres://localhost:5432/relay",
+				"REDIS_TLS_ENABLED":   "true",
+				"REDIS_TLS_CERT_FILE": "/tmp/client.crt",
+			},
+			wantSub: "REDIS_TLS_CERT_FILE and REDIS_TLS_KEY_FILE must be set together",
+		},
+		{
+			name: "invalid redis TLS enabled",
+			env: map[string]string{
+				"DATABASE_URL":      "postgres://localhost:5432/relay",
+				"REDIS_TLS_ENABLED": "sometimes",
+			},
+			wantSub: "invalid REDIS_TLS_ENABLED",
+		},
+		{
+			name: "invalid trusted proxies",
+			env: map[string]string{
+				"DATABASE_URL":    "postgres://localhost:5432/relay",
+				"TRUSTED_PROXIES": "10.0.0.1,not-an-ip",
+			},
+			wantSub: "invalid TRUSTED_PROXIES",
+		},
+		{
+			name: "trusted proxy zone rejected",
+			env: map[string]string{
+				"DATABASE_URL":    "postgres://localhost:5432/relay",
+				"TRUSTED_PROXIES": "fe80::1%eth0",
+			},
+			wantSub: "invalid TRUSTED_PROXIES",
+		},
+		{
+			name: "trusted proxy empty entry rejected",
+			env: map[string]string{
+				"DATABASE_URL":    "postgres://localhost:5432/relay",
+				"TRUSTED_PROXIES": "10.0.0.1,",
+			},
+			wantSub: "invalid TRUSTED_PROXIES",
+		},
+		{
+			name: "trusted proxy broad mapped prefix rejected",
+			env: map[string]string{
+				"DATABASE_URL":    "postgres://localhost:5432/relay",
+				"TRUSTED_PROXIES": "::ffff:0.0.0.0/80",
+			},
+			wantSub: "invalid TRUSTED_PROXIES",
+		},
+		{
+			name: "duplicate sslmode rejected",
+			env: map[string]string{
+				"DATABASE_URL": "postgres://localhost:5432/relay?sslmode=disable&sslmode=verify-full",
+			},
+			wantSub: "invalid DATABASE_URL",
+		},
+		{
+			name: "redis address whitespace rejected",
+			env: map[string]string{
+				"DATABASE_URL": "postgres://localhost:5432/relay",
+				"REDIS_ADDR":   "local host:6379",
+			},
+			wantSub: "invalid REDIS_ADDR",
+		},
+		{
+			name: "invalid HTTP timeout",
+			env: map[string]string{
+				"DATABASE_URL":             "postgres://localhost:5432/relay",
+				"HTTP_READ_HEADER_TIMEOUT": "0s",
+			},
+			wantSub: "invalid HTTP_READ_HEADER_TIMEOUT",
+		},
+		{
+			name: "HTTP max header bytes too small",
+			env: map[string]string{
+				"DATABASE_URL":          "postgres://localhost:5432/relay",
+				"HTTP_MAX_HEADER_BYTES": "128",
+			},
+			wantSub: "invalid HTTP_MAX_HEADER_BYTES",
+		},
 	}
 
 	for _, tc := range tests {
@@ -500,6 +632,145 @@ func TestParseDotEnvErrors(t *testing.T) {
 				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestProductionRequiresHardenedConfig(t *testing.T) {
+	valid := map[string]string{
+		"APP_ENV":           "production",
+		"DATABASE_URL":      "postgres://relay:secret@db.internal:5432/relay?sslmode=verify-full&sslrootcert=/etc/ssl/certs/postgres-ca.pem",
+		"REDIS_ADDR":        "redis.internal:6380",
+		"REDIS_PASSWORD":    "redis-secret",
+		"REDIS_TLS_ENABLED": "true",
+		"REDIS_TLS_CA_FILE": "/etc/ssl/certs/redis-ca.pem",
+		"TRUSTED_PROXIES":   "10.0.0.0/8, 192.168.1.10, 2001:db8::/32",
+	}
+
+	clearEnv(t)
+	for k, v := range valid {
+		t.Setenv(k, v)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("valid production config: %v", err)
+	}
+	if !cfg.RedisTLSEnabled || cfg.RedisTLSCAFile != "/etc/ssl/certs/redis-ca.pem" {
+		t.Fatalf("Redis TLS config = enabled=%v ca=%q", cfg.RedisTLSEnabled, cfg.RedisTLSCAFile)
+	}
+	if len(cfg.TrustedProxies) != 3 {
+		t.Fatalf("TrustedProxies = %v, want 3 prefixes", cfg.TrustedProxies)
+	}
+	for _, tc := range []struct {
+		ip   string
+		want bool
+	}{
+		{"10.1.2.3", true},
+		{"192.168.1.10", true},
+		{"192.168.1.11", false},
+		{"2001:db8::1", true},
+		{"2001:db9::1", false},
+		{"::ffff:10.1.2.3", true},
+	} {
+		ip, err := netip.ParseAddr(tc.ip)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tc.ip, err)
+		}
+		got := false
+		for _, p := range cfg.TrustedProxies {
+			if p.Contains(ip.Unmap()) {
+				got = true
+			}
+		}
+		if got != tc.want {
+			t.Errorf("trusted(%s) = %v, want %v", tc.ip, got, tc.want)
+		}
+	}
+
+	tests := []struct {
+		name     string
+		override map[string]string
+		wantSub  string
+	}{
+		{"missing postgres sslmode", map[string]string{"DATABASE_URL": "postgres://relay:secret@db.internal:5432/relay"}, "sslmode=verify-ca or sslmode=verify-full"},
+		{"postgres sslmode require", map[string]string{"DATABASE_URL": "postgres://relay:secret@db.internal:5432/relay?sslmode=require"}, "sslmode=verify-ca or sslmode=verify-full"},
+		{"postgres sslmode disable", map[string]string{"DATABASE_URL": "postgres://relay:secret@db.internal:5432/relay?sslmode=disable"}, "sslmode=verify-ca or sslmode=verify-full"},
+		{"redis tls disabled", map[string]string{"REDIS_TLS_ENABLED": "false", "REDIS_TLS_CA_FILE": ""}, "REDIS_TLS_ENABLED must be true"},
+		{"redis password missing", map[string]string{"REDIS_PASSWORD": ""}, "REDIS_PASSWORD is required"},
+		{"wildcard metrics", map[string]string{"METRICS_ADDR": ":9090"}, "wildcard bind address"},
+		{"zero ipv4 metrics", map[string]string{"WORKER_METRICS_ADDR": "0.0.0.0:9091"}, "wildcard bind address"},
+		{"zero ipv6 metrics", map[string]string{"SCHEDULER_METRICS_ADDR": "[::]:9092"}, "wildcard bind address"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearEnv(t)
+			for k, v := range valid {
+				t.Setenv(k, v)
+			}
+			for k, v := range tc.override {
+				t.Setenv(k, v)
+			}
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("staging also strict", func(t *testing.T) {
+		clearEnv(t)
+		for k, v := range valid {
+			t.Setenv(k, v)
+		}
+		t.Setenv("APP_ENV", "staging")
+		t.Setenv("DATABASE_URL", "postgres://relay:secret@db.internal:5432/relay?sslmode=disable")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "sslmode=verify-ca or sslmode=verify-full") {
+			t.Fatalf("staging err = %v", err)
+		}
+	})
+
+	t.Run("error does not leak secrets", func(t *testing.T) {
+		clearEnv(t)
+		for k, v := range valid {
+			t.Setenv(k, v)
+		}
+		t.Setenv("DATABASE_URL", "postgres://relay:super-secret-password@db.internal:5432/relay?sslmode=require")
+		t.Setenv("REDIS_PASSWORD", "super-secret-redis-password")
+		t.Setenv("REDIS_TLS_ENABLED", "false")
+		t.Setenv("TRUSTED_PROXIES", "not-an-ip")
+		_, err := Load()
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		for _, secret := range []string{"super-secret-password", "super-secret-redis-password"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("config error leaked secret %q: %v", secret, err)
+			}
+		}
+	})
+}
+
+func TestTrustedProxiesParsing(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost:5432/relay")
+	t.Setenv("TRUSTED_PROXIES", " 127.0.0.1 , ::1, 10.0.0.0/8 , ::ffff:192.0.2.0/120 ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.TrustedProxies) != 4 {
+		t.Fatalf("TrustedProxies = %v, want 4", cfg.TrustedProxies)
+	}
+	for _, raw := range []string{"127.0.0.1", "::1", "10.9.8.7", "192.0.2.5"} {
+		addr := netip.MustParseAddr(raw)
+		found := false
+		for _, p := range cfg.TrustedProxies {
+			if p.Contains(addr) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s not matched in %v", raw, cfg.TrustedProxies)
+		}
 	}
 }
 

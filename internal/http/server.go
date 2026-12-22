@@ -10,8 +10,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -115,6 +115,15 @@ func WithRateLimiter(l rateLimiter, requests int, window time.Duration) Option {
 	}
 }
 
+// WithTrustedProxies configures proxy networks whose X-Forwarded-For and
+// X-Real-IP headers are trusted for client-IP resolution. Without trusted
+// proxies, forwarded headers are ignored and the direct peer address is used.
+func WithTrustedProxies(prefixes []netip.Prefix) Option {
+	return func(s *Server) {
+		s.trustedProxies = append([]netip.Prefix(nil), prefixes...)
+	}
+}
+
 type readinessChecker interface {
 	Ping(ctx context.Context) error
 }
@@ -132,6 +141,7 @@ type Server struct {
 	limiter           rateLimiter
 	rateLimitRequests int
 	rateLimitWindow   time.Duration
+	trustedProxies    []netip.Prefix
 }
 
 func NewServer(logger *slog.Logger, readiness readinessChecker, store jobStore, opts ...Option) *Server {
@@ -976,23 +986,6 @@ func (s *Server) handleAdminCreateAPIKey(w http.ResponseWriter, r *http.Request)
 // open (request allowed, structured warning logged); Postgres quotas
 // remain authoritative for resource protection.
 
-func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		ip := strings.TrimSpace(strings.Split(forwarded, ",")[0])
-		if ip != "" {
-			return ip
-		}
-	}
-	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
-		return real
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 // applyRateLimit checks one bucket. It returns false when the request must
 // be rejected (429 already written). Headers are set for both outcomes.
 func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, bucket string) bool {
@@ -1025,7 +1018,7 @@ func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, bucket s
 
 func (s *Server) ipRateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.applyRateLimit(w, r, "ip:"+clientIP(r)) {
+		if !s.applyRateLimit(w, r, "ip:"+s.clientIP(r)) {
 			return
 		}
 		next.ServeHTTP(w, r)
