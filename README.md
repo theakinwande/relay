@@ -159,7 +159,9 @@ schedules through the same outbox and Redis Streams pipeline. Prometheus
 metrics are exposed on loopback-only listeners by default:
 `127.0.0.1:9090` (API), `127.0.0.1:9091` (worker), and
 `127.0.0.1:9092` (scheduler); set the corresponding `*_METRICS_ADDR`
-variable to an empty string to disable a listener.
+variable to an empty string to disable a listener. The worker also trims
+acknowledged Redis Stream history so transport memory stays bounded; see
+`REDIS_STREAM_RETENTION_*` in `.env.example`.
 
 ## API quick start
 
@@ -356,6 +358,7 @@ make tidy           # Tidy Go dependencies
 -   [x] Request correlation IDs propagated through outbox, queue, and worker logs
 -   [x] Execution latency, throughput, queue depth, and worker health metrics
 -   [x] Project schedule quotas and occurrence cleanup with job retention
+-   [x] Safe Redis Stream retention for acknowledged history
 -   [ ] Dashboard (Phase 6)
 
 ## Development notes

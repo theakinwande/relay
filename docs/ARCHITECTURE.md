@@ -331,6 +331,28 @@ The current queue transport uses the `relay:jobs` stream and the
 correlation ID; workers load the authoritative job record from PostgreSQL
 before executing it and include the correlation ID in execution logs.
 
+`XACK` only clears a consumer group's pending entry; it does not delete the
+stream entry. The worker therefore runs a bounded retention pass
+(`REDIS_STREAM_RETENTION_*`) that keeps the transport from growing without
+bound. A Lua script computes a safe boundary across every consumer group:
+the minimum of each group's last-delivered ID and oldest pending ID. Entries
+below that boundary have been delivered and acknowledged everywhere, so
+they are no longer needed for delivery or recovery. Entries at or above it
+are retained: undelivered entries sit above last-delivered ID, and pending
+entries are protected by the oldest-pending bound. The script also applies a
+minimum-age cutoff and deletes at most the configured batch size, all
+atomically. Relay's required `relay-workers` group must be present, and the
+state of every existing group must be readable; otherwise trimming is
+skipped. Additional groups are included in the boundary while they exist,
+but they are not registered as durable required groups. A short Redis lock
+ensures only one worker replica trims per interval; correctness does not
+depend on the lock because the script itself is atomic and idempotent.
+Groups created for replay must start at the current stream ID (or later),
+because trimmed acknowledged history cannot be replayed. PostgreSQL job
+recovery and Redis consumer-group replay are separate mechanisms: job
+recovery can redispatch pending work, but it cannot reconstruct a group's
+deleted replay history.
+
 Workers claim a job by atomically creating an attempt and moving it to
 `processing`. A processing job whose attempt lease has expired can be
 claimed again, and the expired attempt is recorded as failed. Handler
@@ -476,10 +498,16 @@ Implemented metrics:
     `relay_scheduler_occurrences_created_total`,
     `relay_scheduler_occurrences_skipped_total`, and
     `relay_scheduler_occurrence_failures_total`
+-   Redis Stream retention: `relay_redis_stream_retention_runs_total`
+    with bounded `outcome` (`success`, `error`, `skipped`),
+    `relay_redis_stream_retention_entries_removed_total`,
+    `relay_redis_stream_retention_duration_seconds`, and
+    `relay_redis_stream_retention_last_success_timestamp_seconds`
 -   Scrape-time gauges: `relay_db_pool_connections_*`,
-    `relay_redis_pending_messages`, `relay_worker_heartbeats_active`,
-    `relay_queue_depth`, `relay_oldest_pending_age_seconds`,
-    `relay_outbox_backlog`, and `relay_scheduler_due_schedules`
+    `relay_redis_pending_messages`, `relay_redis_stream_length`,
+    `relay_worker_heartbeats_active`, `relay_queue_depth`,
+    `relay_oldest_pending_age_seconds`, `relay_outbox_backlog`, and
+    `relay_scheduler_due_schedules`
 
 Metric labels are deliberately bounded and never include job IDs,
 correlation IDs, request IDs, arbitrary project IDs, queue/task names, or

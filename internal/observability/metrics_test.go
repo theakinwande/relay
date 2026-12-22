@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ func TestMetricsEndpointAndCardinality(t *testing.T) {
 	m.ObserveHTTP("BREW", 503, time.Millisecond)
 	m.SetWorkerConcurrency(4)
 	m.SetHeartbeatAge(3 * time.Second)
+	m.ObserveStreamRetention("success", 5, 10*time.Millisecond)
 
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -42,6 +44,10 @@ func TestMetricsEndpointAndCardinality(t *testing.T) {
 		`relay_http_requests_total{code="4xx",method="POST"} 1`,
 		"relay_worker_concurrency 4",
 		"relay_worker_heartbeat_age_seconds 3",
+		`relay_redis_stream_retention_runs_total{outcome="success"} 1`,
+		"relay_redis_stream_retention_entries_removed_total 5",
+		"relay_redis_stream_retention_duration_seconds_count 1",
+		"relay_redis_stream_retention_last_success_timestamp_seconds",
 		`relay_http_requests_total{code="5xx",method="OTHER"} 1`,
 		"go_goroutines",
 	} {
@@ -77,6 +83,7 @@ func TestMetricsScrapeTimeGauges(t *testing.T) {
 		OldestPendingAge:      func(context.Context) (time.Duration, error) { return 90 * time.Second, nil },
 		OutboxBacklog:         func(context.Context) (int64, error) { return 4, nil },
 		SchedulerDueSchedules: func(context.Context) (int64, error) { return 5, nil },
+		StreamLength:          func(context.Context) (int64, error) { return 11, nil },
 	})
 	rec := httptest.NewRecorder()
 	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -88,10 +95,67 @@ func TestMetricsScrapeTimeGauges(t *testing.T) {
 		"relay_oldest_pending_age_seconds 90",
 		"relay_outbox_backlog 4",
 		"relay_scheduler_due_schedules 5",
+		"relay_redis_stream_length 11",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics body missing %q", want)
 		}
+	}
+}
+
+func scrapeMetrics(t *testing.T, m *Metrics) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics status = %d", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+func metricValue(t *testing.T, body, name string) float64 {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, name+" ") {
+			value, err := strconv.ParseFloat(strings.TrimPrefix(line, name+" "), 64)
+			if err != nil {
+				t.Fatalf("parse metric %s: %v", name, err)
+			}
+			return value
+		}
+	}
+	t.Fatalf("metric %s not found in:\n%s", name, body)
+	return 0
+}
+
+func TestStreamRetentionMetricsOutcomes(t *testing.T) {
+	m := New(Sources{})
+	m.ObserveStreamRetention("success", 3, time.Millisecond)
+	lastSuccess := metricValue(t, scrapeMetrics(t, m), "relay_redis_stream_retention_last_success_timestamp_seconds")
+	if lastSuccess == 0 {
+		t.Fatal("successful retention did not update last-success timestamp")
+	}
+	m.ObserveStreamRetention("error", 0, time.Millisecond)
+	m.ObserveStreamRetention("skipped", 0, time.Millisecond)
+	m.ObserveStreamRetention("unexpected", 0, time.Millisecond)
+	body := scrapeMetrics(t, m)
+	if got := metricValue(t, body, "relay_redis_stream_retention_last_success_timestamp_seconds"); got != lastSuccess {
+		t.Fatalf("last-success changed on non-success outcome: %v -> %v", lastSuccess, got)
+	}
+	if got := metricValue(t, body, "relay_redis_stream_retention_entries_removed_total"); got != 3 {
+		t.Fatalf("entries removed = %v, want 3", got)
+	}
+	for _, want := range []string{
+		`relay_redis_stream_retention_runs_total{outcome="success"} 1`,
+		`relay_redis_stream_retention_runs_total{outcome="error"} 2`,
+		`relay_redis_stream_retention_runs_total{outcome="skipped"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics body missing %q", want)
+		}
+	}
+	if strings.Contains(body, `outcome="unexpected"`) {
+		t.Error("unbounded retention outcome label was exposed")
 	}
 }
 

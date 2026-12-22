@@ -92,6 +92,7 @@ type fakeSource struct {
 	messages         []queue.Message
 	acked            []string
 	ackHook          func(messageID string)
+	retainFn         func(ctx context.Context, opts queue.StreamRetentionOptions) (queue.StreamRetentionResult, error)
 	readErr          error
 	readErrRemaining int
 	heartbeatSet     bool
@@ -134,6 +135,16 @@ func (f *fakeSource) Read(ctx context.Context, _ string, count int64, block time
 
 func (f *fakeSource) ClaimStale(context.Context, string, time.Duration, int64) ([]queue.Message, error) {
 	return nil, nil
+}
+
+func (f *fakeSource) TrimStream(ctx context.Context, opts queue.StreamRetentionOptions) (queue.StreamRetentionResult, error) {
+	f.mu.Lock()
+	fn := f.retainFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, opts)
+	}
+	return queue.StreamRetentionResult{Skipped: true, Reason: "no retention configured"}, nil
 }
 
 func (f *fakeSource) Ack(_ context.Context, messageID string) error {
@@ -608,6 +619,42 @@ func TestWorkerRejectsInvalidJitter(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected jitter validation error")
+	}
+}
+
+func TestWorkerRunStreamRetentionLifecycle(t *testing.T) {
+	source := &fakeSource{}
+	var calls atomic.Int32
+	source.retainFn = func(context.Context, queue.StreamRetentionOptions) (queue.StreamRetentionResult, error) {
+		if calls.Add(1) == 1 {
+			return queue.StreamRetentionResult{}, errors.New("temporary redis failure")
+		}
+		return queue.StreamRetentionResult{Removed: 1, Boundary: "1-0", Length: 1}, nil
+	}
+	w := testWorker(t, &fakeStore{}, source, NewRegistry(), 1)
+	w.cfg.StreamRetentionEnabled = true
+	w.cfg.StreamRetentionInterval = 5 * time.Millisecond
+	w.cfg.StreamRetentionMinAge = time.Second
+	w.cfg.StreamRetentionMaxEntries = 10
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("worker Run: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not stop after retention interval cancellation")
+	}
+	if calls.Load() < 3 {
+		t.Fatalf("retention calls = %d, want at least 3 (errors must not stop the loop)", calls.Load())
 	}
 }
 

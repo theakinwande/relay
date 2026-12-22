@@ -30,6 +30,10 @@ type Config struct {
 	WorkerMetricsAddr       string
 	SchedulerMetricsAddr    string
 	SchedulerPollInterval   time.Duration
+	StreamRetentionEnabled  bool
+	StreamRetentionInterval time.Duration
+	StreamRetentionMinAge   time.Duration
+	StreamRetentionMaxBatch int
 	ShutdownTimeout         time.Duration
 	WorkerConcurrency       int
 	WorkerHandlerTimeout    time.Duration
@@ -87,6 +91,10 @@ func loadFrom(dotEnvPath string) (Config, error) {
 		WorkerMetricsAddr:       "127.0.0.1:9091",
 		SchedulerMetricsAddr:    "127.0.0.1:9092",
 		SchedulerPollInterval:   5 * time.Second,
+		StreamRetentionEnabled:  true,
+		StreamRetentionInterval: 5 * time.Minute,
+		StreamRetentionMinAge:   time.Hour,
+		StreamRetentionMaxBatch: 1000,
 		RedisAddr:               lookupOrDefault(lookup, "REDIS_ADDR", "localhost:6379"),
 		RedisDB:                 0,
 		ShutdownTimeout:         10 * time.Second,
@@ -258,6 +266,27 @@ func loadFrom(dotEnvPath string) (Config, error) {
 
 	durationSetting("RATE_LIMIT_WINDOW", &cfg.RateLimitWindow)
 	durationSetting("SCHEDULER_POLL_INTERVAL", &cfg.SchedulerPollInterval)
+	durationSetting("REDIS_STREAM_RETENTION_INTERVAL", &cfg.StreamRetentionInterval)
+	// Minimum age may be zero (trim all acknowledged history), but not negative.
+	if raw, ok := lookup("REDIS_STREAM_RETENTION_MIN_AGE"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		value, err := time.ParseDuration(trimmed)
+		if err != nil || value < 0 {
+			errs = append(errs, fmt.Errorf("invalid REDIS_STREAM_RETENTION_MIN_AGE %q: must be a non-negative duration", trimmed))
+		} else {
+			cfg.StreamRetentionMinAge = value
+		}
+	}
+	if raw, ok := lookup("REDIS_STREAM_RETENTION_ENABLED"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		enabled, err := strconv.ParseBool(trimmed)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid REDIS_STREAM_RETENTION_ENABLED %q: must be a boolean", trimmed))
+		} else {
+			cfg.StreamRetentionEnabled = enabled
+		}
+	}
+	intSetting("REDIS_STREAM_RETENTION_MAX_BATCH_SIZE", &cfg.StreamRetentionMaxBatch, 1, 1000000)
 	if val, ok := lookup("METRICS_ADDR"); ok {
 		cfg.MetricsAddr = strings.TrimSpace(val)
 	}

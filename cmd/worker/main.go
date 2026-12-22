@@ -68,6 +68,7 @@ func run(logger *slog.Logger) error {
 	sources.Logger = logger
 	sources.RedisPending = q.PendingCount
 	sources.WorkerHeartbeats = q.HeartbeatCount
+	sources.StreamLength = q.StreamLength
 	metrics := observability.New(sources)
 	if cfg.WorkerMetricsAddr != "" {
 		metricsSrv, err := observability.StartServer(cfg.WorkerMetricsAddr, metrics, logger)
@@ -102,6 +103,11 @@ func run(logger *slog.Logger) error {
 		CleanupBatchSize: cfg.CleanupBatchSize,
 		Metrics:          metrics,
 		ShutdownTimeout:  cfg.ShutdownTimeout,
+
+		StreamRetentionEnabled:    cfg.StreamRetentionEnabled,
+		StreamRetentionInterval:   cfg.StreamRetentionInterval,
+		StreamRetentionMinAge:     cfg.StreamRetentionMinAge,
+		StreamRetentionMaxEntries: int64(cfg.StreamRetentionMaxBatch),
 	})
 	if err != nil {
 		return err

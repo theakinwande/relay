@@ -39,6 +39,13 @@ type messageSource interface {
 	ClearHeartbeat(ctx context.Context, workerID string) error
 }
 
+// streamRetainer is implemented by queue sources that can safely trim
+// acknowledged stream history. It is optional so existing sources and tests do
+// not need to provide retention.
+type streamRetainer interface {
+	TrimStream(ctx context.Context, opts queue.StreamRetentionOptions) (queue.StreamRetentionResult, error)
+}
+
 type Config struct {
 	ID                 string
 	Concurrency        int
@@ -55,11 +62,17 @@ type Config struct {
 	CleanupBatchSize   int
 	Metrics            *observability.Metrics
 	ShutdownTimeout    time.Duration
+
+	StreamRetentionEnabled    bool
+	StreamRetentionInterval   time.Duration
+	StreamRetentionMinAge     time.Duration
+	StreamRetentionMaxEntries int64
 }
 
 type Worker struct {
 	store            jobStore
 	source           messageSource
+	retainer         streamRetainer
 	registry         *Registry
 	logger           *slog.Logger
 	cfg              Config
@@ -100,6 +113,21 @@ func New(store jobStore, source messageSource, registry *Registry, logger *slog.
 	if cfg.ShutdownTimeout <= 0 {
 		return nil, errors.New("shutdown timeout must be positive")
 	}
+	retainer, _ := source.(streamRetainer)
+	if cfg.StreamRetentionEnabled {
+		if cfg.StreamRetentionInterval <= 0 {
+			return nil, errors.New("stream retention interval must be positive when retention is enabled")
+		}
+		if cfg.StreamRetentionMinAge < 0 {
+			return nil, errors.New("stream retention minimum age must not be negative")
+		}
+		if cfg.StreamRetentionMaxEntries <= 0 {
+			return nil, errors.New("stream retention max entries must be positive when retention is enabled")
+		}
+		if retainer == nil {
+			return nil, errors.New("message source does not support stream retention")
+		}
+	}
 	recoveryEvery := cfg.RecoveryInterval
 	if recoveryEvery <= 0 {
 		recoveryEvery = defaultRecoveryInterval
@@ -115,6 +143,7 @@ func New(store jobStore, source messageSource, registry *Registry, logger *slog.
 	return &Worker{
 		store:            store,
 		source:           source,
+		retainer:         retainer,
 		registry:         registry,
 		logger:           logger,
 		cfg:              cfg,
@@ -165,6 +194,13 @@ func (w *Worker) Run(ctx context.Context) error {
 		defer cleanupTicker.Stop()
 	}
 
+	var retentionC <-chan time.Time
+	if w.cfg.StreamRetentionEnabled {
+		retentionTicker := time.NewTicker(w.cfg.StreamRetentionInterval)
+		defer retentionTicker.Stop()
+		retentionC = retentionTicker.C
+	}
+
 	w.logger.Info("worker started",
 		"worker_id", w.cfg.ID,
 		"concurrency", w.cfg.Concurrency,
@@ -182,6 +218,8 @@ readLoop:
 			w.recoverStaleJobs(ctx)
 		case <-cleanupChan(cleanupTicker):
 			w.cleanupExpired(ctx)
+		case <-retentionC:
+			w.retainStream(ctx)
 		default:
 		}
 
@@ -490,6 +528,40 @@ func cleanupChan(t *time.Ticker) <-chan time.Time {
 		return nil
 	}
 	return t.C
+}
+
+// retainStream trims only acknowledged Redis Stream history. Failures are
+// logged and retried on the next interval; they never stop the worker.
+func (w *Worker) retainStream(ctx context.Context) {
+	if w.retainer == nil {
+		return
+	}
+	start := time.Now()
+	result, err := w.retainer.TrimStream(ctx, queue.StreamRetentionOptions{
+		MinAge:     w.cfg.StreamRetentionMinAge,
+		MaxEntries: w.cfg.StreamRetentionMaxEntries,
+		LockTTL:    w.cfg.StreamRetentionInterval,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			w.logger.Error("failed to trim redis stream", "worker_id", w.cfg.ID, "error", err)
+			w.cfg.Metrics.ObserveStreamRetention("error", 0, time.Since(start))
+		}
+		return
+	}
+	outcome := "success"
+	if result.Skipped {
+		outcome = "skipped"
+	}
+	w.cfg.Metrics.ObserveStreamRetention(outcome, result.Removed, time.Since(start))
+	if result.Removed > 0 {
+		w.logger.Info("trimmed acknowledged redis stream history",
+			"worker_id", w.cfg.ID,
+			"removed", result.Removed,
+			"boundary", result.Boundary,
+			"stream_length", result.Length,
+		)
+	}
 }
 
 func (w *Worker) cleanupExpired(ctx context.Context) {

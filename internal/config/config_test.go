@@ -47,6 +47,10 @@ func clearEnv(t *testing.T) {
 		"QUOTA_MAX_QUEUES",
 		"QUOTA_MAX_API_KEYS",
 		"QUOTA_MAX_SCHEDULES",
+		"REDIS_STREAM_RETENTION_ENABLED",
+		"REDIS_STREAM_RETENTION_INTERVAL",
+		"REDIS_STREAM_RETENTION_MIN_AGE",
+		"REDIS_STREAM_RETENTION_MAX_BATCH_SIZE",
 	}
 	for _, k := range keys {
 		if val, ok := os.LookupEnv(k); ok {
@@ -124,6 +128,11 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.SchedulerPollInterval != 5*time.Second {
 		t.Errorf("SchedulerPollInterval = %v, want 5s", cfg.SchedulerPollInterval)
 	}
+	if !cfg.StreamRetentionEnabled || cfg.StreamRetentionInterval != 5*time.Minute ||
+		cfg.StreamRetentionMinAge != time.Hour || cfg.StreamRetentionMaxBatch != 1000 {
+		t.Errorf("stream retention defaults = enabled=%v interval=%v minAge=%v batch=%d",
+			cfg.StreamRetentionEnabled, cfg.StreamRetentionInterval, cfg.StreamRetentionMinAge, cfg.StreamRetentionMaxBatch)
+	}
 }
 
 func TestLoadSchedulerAndMetricsOverrides(t *testing.T) {
@@ -134,6 +143,10 @@ func TestLoadSchedulerAndMetricsOverrides(t *testing.T) {
 	t.Setenv("SCHEDULER_METRICS_ADDR", "127.0.0.1:19092")
 	t.Setenv("SCHEDULER_POLL_INTERVAL", "250ms")
 	t.Setenv("QUOTA_MAX_SCHEDULES", "5")
+	t.Setenv("REDIS_STREAM_RETENTION_ENABLED", "false")
+	t.Setenv("REDIS_STREAM_RETENTION_INTERVAL", "30s")
+	t.Setenv("REDIS_STREAM_RETENTION_MIN_AGE", "0s")
+	t.Setenv("REDIS_STREAM_RETENTION_MAX_BATCH_SIZE", "25")
 
 	cfg, err := Load()
 	if err != nil {
@@ -150,6 +163,11 @@ func TestLoadSchedulerAndMetricsOverrides(t *testing.T) {
 	}
 	if cfg.SchedulerPollInterval != 250*time.Millisecond {
 		t.Errorf("SchedulerPollInterval = %v, want 250ms", cfg.SchedulerPollInterval)
+	}
+	if cfg.StreamRetentionEnabled || cfg.StreamRetentionInterval != 30*time.Second ||
+		cfg.StreamRetentionMinAge != 0 || cfg.StreamRetentionMaxBatch != 25 {
+		t.Errorf("stream retention overrides = enabled=%v interval=%v minAge=%v batch=%d",
+			cfg.StreamRetentionEnabled, cfg.StreamRetentionInterval, cfg.StreamRetentionMinAge, cfg.StreamRetentionMaxBatch)
 	}
 }
 
@@ -343,6 +361,38 @@ func TestLoadValidationErrors(t *testing.T) {
 				"DATABASE_URL":        "postgres://localhost:5432/relay",
 			},
 			wantSub: "invalid QUOTA_MAX_SCHEDULES",
+		},
+		{
+			name: "invalid stream retention enabled",
+			env: map[string]string{
+				"REDIS_STREAM_RETENTION_ENABLED": "sometimes",
+				"DATABASE_URL":                   "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid REDIS_STREAM_RETENTION_ENABLED",
+		},
+		{
+			name: "invalid stream retention interval",
+			env: map[string]string{
+				"REDIS_STREAM_RETENTION_INTERVAL": "0s",
+				"DATABASE_URL":                    "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid REDIS_STREAM_RETENTION_INTERVAL",
+		},
+		{
+			name: "negative stream retention min age",
+			env: map[string]string{
+				"REDIS_STREAM_RETENTION_MIN_AGE": "-1s",
+				"DATABASE_URL":                   "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid REDIS_STREAM_RETENTION_MIN_AGE",
+		},
+		{
+			name: "invalid stream retention batch",
+			env: map[string]string{
+				"REDIS_STREAM_RETENTION_MAX_BATCH_SIZE": "0",
+				"DATABASE_URL":                          "postgres://localhost:5432/relay",
+			},
+			wantSub: "invalid REDIS_STREAM_RETENTION_MAX_BATCH_SIZE",
 		},
 	}
 

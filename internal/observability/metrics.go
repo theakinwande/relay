@@ -32,6 +32,7 @@ type Sources struct {
 	OldestPendingAge      func(ctx context.Context) (time.Duration, error)
 	OutboxBacklog         func(ctx context.Context) (int64, error)
 	SchedulerDueSchedules func(ctx context.Context) (int64, error)
+	StreamLength          func(ctx context.Context) (int64, error)
 }
 
 type Metrics struct {
@@ -52,6 +53,11 @@ type Metrics struct {
 	schedulerOccurrencesCreated prometheus.Counter
 	schedulerOccurrencesSkipped prometheus.Counter
 	schedulerFailures           prometheus.Counter
+
+	streamRetentionRuns        *prometheus.CounterVec
+	streamRetentionRemoved     prometheus.Counter
+	streamRetentionDuration    prometheus.Histogram
+	streamRetentionLastSuccess prometheus.Gauge
 }
 
 func New(sources Sources) *Metrics {
@@ -113,6 +119,19 @@ func New(sources Sources) *Metrics {
 		schedulerFailures: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "relay_scheduler_occurrence_failures_total", Help: "Due schedule processing failures retried on later ticks.",
 		}),
+		streamRetentionRuns: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "relay_redis_stream_retention_runs_total", Help: "Redis stream retention passes by bounded outcome.",
+		}, []string{"outcome"}),
+		streamRetentionRemoved: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "relay_redis_stream_retention_entries_removed_total", Help: "Acknowledged Redis stream entries removed by retention.",
+		}),
+		streamRetentionDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name: "relay_redis_stream_retention_duration_seconds", Help: "Duration of one Redis stream retention pass.",
+			Buckets: prometheus.DefBuckets,
+		}),
+		streamRetentionLastSuccess: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "relay_redis_stream_retention_last_success_timestamp_seconds", Help: "Unix timestamp of the last successful Redis stream retention pass.",
+		}),
 	}
 	for _, c := range []prometheus.Collector{
 		m.jobsSubmitted, m.jobsCompleted, m.jobsRetried, m.jobsFailed,
@@ -120,6 +139,8 @@ func New(sources Sources) *Metrics {
 		m.workerConcurrency, m.heartbeatAgeSeconds,
 		m.schedulerTicks, m.schedulerTickDuration, m.schedulerOccurrencesCreated,
 		m.schedulerOccurrencesSkipped, m.schedulerFailures,
+		m.streamRetentionRuns, m.streamRetentionRemoved, m.streamRetentionDuration,
+		m.streamRetentionLastSuccess,
 	} {
 		reg.MustRegister(c)
 	}
@@ -192,6 +213,12 @@ func New(sources Sources) *Metrics {
 	if sources.SchedulerDueSchedules != nil {
 		registerGauge("relay_scheduler_due_schedules", "Enabled schedules currently due for materialization.", func(ctx context.Context) (float64, error) {
 			v, err := sources.SchedulerDueSchedules(ctx)
+			return float64(v), err
+		})
+	}
+	if sources.StreamLength != nil {
+		registerGauge("relay_redis_stream_length", "Entries currently stored in the Redis Streams transport.", func(ctx context.Context) (float64, error) {
+			v, err := sources.StreamLength(ctx)
 			return float64(v), err
 		})
 	}
@@ -292,6 +319,30 @@ func (m *Metrics) ObserveSchedulerTick(success bool, d time.Duration, created, s
 	}
 	if failures > 0 {
 		m.schedulerFailures.Add(float64(failures))
+	}
+}
+
+// ObserveStreamRetention records one retention pass. Outcome is normalized to
+// a bounded set so labels cannot grow from caller input.
+func (m *Metrics) ObserveStreamRetention(outcome string, removed int64, d time.Duration) {
+	if m == nil {
+		return
+	}
+	switch outcome {
+	case "success", "error", "skipped":
+	default:
+		outcome = "error"
+	}
+	if d < 0 {
+		d = 0
+	}
+	m.streamRetentionRuns.WithLabelValues(outcome).Inc()
+	m.streamRetentionDuration.Observe(d.Seconds())
+	if removed > 0 {
+		m.streamRetentionRemoved.Add(float64(removed))
+	}
+	if outcome == "success" {
+		m.streamRetentionLastSuccess.SetToCurrentTime()
 	}
 }
 

@@ -177,6 +177,22 @@ Environment variables supplied by the process environment take precedence.
 
   `SCHEDULER_METRICS_ADDR` `127.0.0.1:9092`       Scheduler Prometheus metrics
                                                   listener; empty disables
+
+  `REDIS_STREAM_RETENTION_ENABLED` `true`        Trim acknowledged Redis
+                                                  Stream history in the worker;
+                                                  false disables trimming
+                                                  without affecting delivery
+
+  `REDIS_STREAM_RETENTION_INTERVAL` `5m`          Retention pass interval;
+                                                  also the coordination-lock
+                                                  TTL across worker replicas
+
+  `REDIS_STREAM_RETENTION_MIN_AGE` `1h`           Minimum age of acknowledged
+                                                  entries before trimming;
+                                                  0 allows immediate trimming
+
+  `REDIS_STREAM_RETENTION_MAX_BATCH_SIZE` `1000` Maximum entries deleted by
+                                                  one retention pass
   -----------------------------------------------------------------------
 
 Never commit `.env`. The credentials in `.env.example` and Compose are
@@ -234,9 +250,11 @@ RELAY_TEST_REDIS_ADDR='localhost:6379' \
 go test -race ./...
 ```
 
-The repository and outbox tests require PostgreSQL; the queue client test
-requires Redis; the worker integration tests require both. Apply
-migrations before running the database-backed tests.
+The repository and outbox tests require PostgreSQL; the queue client and
+stream-retention tests require Redis; the worker integration tests require
+both. Apply migrations before running the database-backed tests. Use
+disposable infrastructure for integration tests, never a shared development
+database or Redis instance.
 
 Integration tests cover idempotent and concurrent submission,
 scheduled/retry promotion, exponential backoff scheduling, stale lease
@@ -333,6 +351,28 @@ at the latest migration.
     correlation IDs as labels. Scheduler metrics include bounded
     `relay_scheduler_ticks_total{outcome}` (`ok`/`error`) and the
     scrape-time `relay_scheduler_due_schedules` gauge.
+-   Redis Stream retention runs in the worker. It deletes an entry only when
+    no existing consumer group can still need it (it is below every group's
+    delivery position and is not pending in any group), it is older than
+    `REDIS_STREAM_RETENTION_MIN_AGE`, and it is below the bounded batch
+    limit. Entries below a group's last-delivered ID are either acknowledged
+    or precede that group's starting position (a group created at the current
+    stream ID); pending entries are protected by the oldest pending ID and
+    undelivered entries sit above last-delivered ID, so neither is ever
+    deleted. The required `relay-workers` group must exist, and the safe
+    boundary is the minimum across all existing groups of last-delivered ID
+    and oldest pending ID; a missing required group or unreadable group state
+    skips trimming. Additional groups are protected while they exist but are
+    not durable required groups; replay groups must start at the current
+    stream ID. A short Redis lock limits
+    trimming to one worker replica per interval, but the trim script is
+    atomic and idempotent on its own. Retention failures are logged and
+    retried on the next interval; they do not stop the worker. Metrics:
+    `relay_redis_stream_retention_runs_total{outcome}`,
+    `relay_redis_stream_retention_entries_removed_total`,
+    `relay_redis_stream_retention_duration_seconds`,
+    `relay_redis_stream_retention_last_success_timestamp_seconds`, and the
+    scrape-time `relay_redis_stream_length` gauge.
 
 ## Database inspection
 

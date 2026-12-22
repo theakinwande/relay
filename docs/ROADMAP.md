@@ -78,6 +78,7 @@ and durable API.
 -   [x] Structured logs and correlation IDs
 -   [x] Execution latency and throughput metrics
 -   [x] Queue depth and worker health metrics
+-   [x] Safe Redis Stream retention for acknowledged history
 
 ## Phase 6 --- Dashboard and deployment
 
