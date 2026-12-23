@@ -10,6 +10,7 @@ unverified claims.
 - **Release date:** <YYYY-MM-DD>
 - **Git tag / commit:** v<version> / <full commit SHA>
 - **Pre-release:** <yes/no>
+- **License:** Apache-2.0 (see `LICENSE` and `NOTICE`)
 
 ## Image digests
 
@@ -45,7 +46,19 @@ unverified claims.
 - CI run: <URL or run ID>
 - Go tests / race / integration:
 - Docker targets built:
+- Release workflow run (build/verify/Trivy scan/keyless sign): <URL or run ID,
+  or "not run yet">
+- Cosign version: `v3.1.7`
+- Certificate identity:
+  `https://github.com/theakinwande/relay/.github/workflows/release.yml@refs/tags/v<version>`
+- OIDC issuer: `https://token.actions.githubusercontent.com`
+- Signed release artifacts and `checksums.txt` attached/available:
 - SBOMs and vulnerability scans:
+- Independent consumer verification command and result:
+  `python3 scripts/verify_signed_release.py --release-dir release-<target>-<version> --target <target> --version <version> --commit <full-sha> --build-date <commit-date> --repository theakinwande/relay --tag v<version> --platform linux/amd64 --cosign <pinned-cosign>`
+- Reproducibility note: image manifest/config/layers/binary/SBOM digest
+  stability; whether signed OCI tar/provenance bytes are byte-identical
+  (BuildKit invocation metadata may differ)
 - Staging acceptance: <not run / results and date>
 
 ## Known limitations

@@ -433,11 +433,17 @@ func StartServer(addr string, m *Metrics, logger *slog.Logger) (*http.Server, er
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
+	started := make(chan struct{})
 	go func() {
+		close(started)
 		logger.Info("metrics server starting", "addr", ln.Addr().String())
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server failed", "addr", addr, "error", err)
 		}
 	}()
+	// Wait until the serving goroutine has started before returning. The
+	// listener is already bound, so callers can connect as soon as StartServer
+	// returns without polling for the server to come up.
+	<-started
 	return srv, nil
 }

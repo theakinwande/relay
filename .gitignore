@@ -18,6 +18,10 @@ coverage.out
 coverage.html
 *.test
 
+# Python release-tooling artifacts
+__pycache__/
+*.pyc
+
 # Local logs
 *.log
 

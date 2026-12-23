@@ -4,7 +4,7 @@
 
 Install:
 
--   Go 1.26 or later.
+-   Go 1.26.12 or later (latest 1.26 patch).
 -   Docker Engine and Docker Compose v2.
 -   Git.
 -   Goose CLI.
@@ -59,6 +59,13 @@ valid trusted-proxy CIDRs. Local development defaults remain in
 `.env.example`; see [Deployment and Security](DEPLOYMENT.md) for TLS,
 secrets, trusted proxies, container hardening, health checks, and deployment
 procedures.
+
+The supported toolchain is **Go 1.26.12** (latest 1.26 patch). `go.mod`
+declares only the language minimum (`go 1.26.0`), deliberately without a
+`toolchain` directive so builds do not download a toolchain implicitly.
+`make check-go` (also a prerequisite of the Make build/test targets) and CI
+run `scripts/check-go-version.sh`, which fails with both the required and
+detected versions when an older patch is active.
 
   -----------------------------------------------------------------------
   Variable                Default                 Description
@@ -250,6 +257,7 @@ for local development only.
 ## Useful commands
 
 ``` bash
+make check-go
 make infra-up
 make infra-down
 make run
@@ -348,9 +356,9 @@ at the latest migration.
 `.github/workflows/ci.yml` runs on pull requests targeting `main`, pushes to
 `main`, and manual `workflow_dispatch`. It requests only `contents: read`,
 pins action versions, and pins `goose` v3.30.2 and `govulncheck` v1.11.0.
-CI selects the latest Go 1.26 patch (`1.26.x`), consistent with the
-`go 1.26.0` minimum in `go.mod`, so Go standard-library security fixes are
-included without editing module dependencies.
+CI pins Go 1.26.12, matching the Docker builder digest, so local, CI, and
+release binaries use one reproducible toolchain with current Go
+standard-library security fixes.
 
 The workflow has six jobs:
 
@@ -430,8 +438,8 @@ What a failed CI run means:
 from Relay's code; it can miss vulnerabilities reached through reflection
 or `unsafe`, it requires network access to `vuln.go.dev`, and it never
 upgrades dependencies automatically. Run `go install
-golang.org/x/vuln/cmd/govulncheck@v1.11.0` and `govulncheck ./...` with the
-latest Go 1.26 patch installed; older patches may report Go standard
+golang.org/x/vuln/cmd/govulncheck@v1.11.0` and `govulncheck ./...` with Go
+1.26.12 or a newer 1.26 patch installed; older patches may report Go standard
 library advisories already fixed upstream.
 
 ## Operational behaviour

@@ -100,7 +100,7 @@ decisions.
 
 ## Requirements
 
--   Go 1.26 or later
+-   Go 1.26.12 or later (latest 1.26 patch)
 -   Docker Engine
 -   Docker Compose v2
 -   Git
@@ -328,6 +328,7 @@ job, _, err := client.SubmitJob(ctx, relayclient.SubmitJobRequest{
 ``` bash
 make infra-up           # Start PostgreSQL and Redis
 make infra-down         # Stop infrastructure
+make check-go           # Verify the Go toolchain is >= 1.26.12
 make run                # Run the API
 make run-worker         # Run the worker and outbox publisher
 make run-scheduler      # Run the recurring-job scheduler
@@ -387,6 +388,7 @@ make tidy           # Tidy Go dependencies
 -   [x] Configurable HTTP timeouts, header/body limits, and graceful shutdown audit
 -   [x] Multi-target non-root container images and hardened production Compose example
 -   [x] Deployment and security runbook ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md))
+-   [x] Supply-chain release engineering ([docs/RELEASE.md](docs/RELEASE.md)): digest-pinned reproducible images, non-publishing build/verify/Trivy scan/keyless-signing workflow configuration, independent signed-release consumer verifier, and negative tests (locally verified; GitHub-hosted OIDC signing, registry publish, and tagging pending)
 -   [ ] Dashboard (Phase 6)
 
 ## Development notes
@@ -407,7 +409,9 @@ the [Deployment and Security Runbook](docs/DEPLOYMENT.md) before deploying.
 Read [Development Guide](docs/DEVELOPMENT.md) before contributing,
 [Deployment and Security](docs/DEPLOYMENT.md) for production topology,
 TLS/secrets, container hardening, trusted proxies, health checks, rollback,
-and deployment procedures, and [Roadmap](docs/ROADMAP.md) for the planned
+and deployment procedures, [Release Engineering](docs/RELEASE.md) for version
+metadata, reproducible builds, supply-chain signing/verification, and the
+release checklist, and [Roadmap](docs/ROADMAP.md) for the planned
 implementation sequence. For PostgreSQL backup, verification, clean-target
 restore, Redis recovery, and disaster-recovery procedures, see
 [Backup and Recovery](docs/BACKUP_RECOVERY.md). The implemented backup
@@ -421,5 +425,11 @@ commands.
 
 ## License
 
-A license has not yet been selected. Add a `LICENSE` file before
-publishing the repository for reuse.
+Relay is licensed under the Apache License, Version 2.0. See
+[LICENSE](LICENSE) for the full text and [NOTICE](NOTICE) for the copyright
+notice.
+
+Copyright 2026 Akinwande Oyewusi.
+
+Third-party dependencies, base images, and PostgreSQL client tools retain
+their own licenses; Relay's license does not relicense them.

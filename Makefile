@@ -1,4 +1,7 @@
-.PHONY: infra-up infra-down run run-worker run-scheduler build build-worker build-scheduler build-backup test vet fmt tidy migrate-up migrate-down
+.PHONY: check-go infra-up infra-down run run-worker run-scheduler build build-worker build-scheduler build-backup test vet fmt tidy migrate-up migrate-down
+
+check-go:
+	@./scripts/check-go-version.sh
 
 infra-up:
 	docker compose up -d
@@ -6,37 +9,37 @@ infra-up:
 infra-down:
 	docker compose down
 
-run:
+run: check-go
 	go run ./cmd/api
 
-run-worker:
+run-worker: check-go
 	go run ./cmd/worker
 
-run-scheduler:
+run-scheduler: check-go
 	go run ./cmd/scheduler
 
-build:
+build: check-go
 	go build -o bin/relay-api ./cmd/api
 
-build-worker:
+build-worker: check-go
 	go build -o bin/relay-worker ./cmd/worker
 
-build-scheduler:
+build-scheduler: check-go
 	go build -o bin/relay-scheduler ./cmd/scheduler
 
-build-backup:
+build-backup: check-go
 	go build -o bin/relay-backup ./cmd/relay-backup
 
-test:
+test: check-go
 	go test -race ./...
 
-vet:
+vet: check-go
 	go vet ./...
 
-fmt:
+fmt: check-go
 	gofmt -w .
 
-tidy:
+tidy: check-go
 	go mod tidy
 
 migrate-up:

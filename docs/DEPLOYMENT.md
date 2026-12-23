@@ -194,10 +194,10 @@ runtime targets:
 
 | Target | Runtime base | Purpose | Writable paths |
 | --- | --- | --- | --- |
-| `api` (default) | Alpine 3.21 + CA certs | API + healthcheck | read-only-compatible; `/tmp` if mounted |
-| `worker` | Alpine 3.21 + CA certs | worker + outbox publisher | read-only-compatible; `/tmp` if mounted |
-| `scheduler` | Alpine 3.21 + CA certs | recurring scheduler | read-only-compatible; `/tmp` if mounted |
-| `backup` | PostgreSQL 16 Alpine + CA certs | one-shot `relay-backup` | `/backups` volume + `/tmp` |
+| `api` (default) | Alpine 3.22 + CA certs | API + healthcheck | read-only-compatible; `/tmp` if mounted |
+| `worker` | Alpine 3.22 + CA certs | worker + outbox publisher | read-only-compatible; `/tmp` if mounted |
+| `scheduler` | Alpine 3.22 + CA certs | recurring scheduler | read-only-compatible; `/tmp` if mounted |
+| `backup` | Alpine 3.22 + PostgreSQL 16 client tools | one-shot `relay-backup` | `/backups` volume + `/tmp` |
 
 All runtime targets run as non-root user `relay` (UID/GID `10001`), contain no
 Go toolchain or build dependencies, use exec-form entrypoints for signal
@@ -256,6 +256,11 @@ images) and CA files readable by UID `10001`.
     environment file or orchestrator secret store; never commit them.
 3.  Build/publish the four images from the same commit/tag. Keep the
     `relay-backup` image at PostgreSQL server major version 16 client tools.
+    Before deploying, verify downloaded release artifacts with
+    `scripts/verify_signed_release.py` and the pinned Cosign `v3.1.7` binary
+    as described under "Release artifact and signature verification" below.
+    Registry publishing and GitHub-hosted signing are not yet approved or
+    executed; only locally validated workflow/verifier artifacts exist today.
 4.  Configure `TRUSTED_PROXIES` to the exact reverse-proxy IP/CIDR. Terminate
     client TLS at the reverse proxy and forward only to the API port with
     `X-Forwarded-For` overwritten/sanitized for external clients.
@@ -283,6 +288,43 @@ images) and CA files readable by UID `10001`.
     store the returned key securely.
 8.  Schedule verified backups (see Backup and recovery) and confirm files are
     copied off the database host.
+
+### Release artifact and signature verification
+
+The non-publishing release workflow (`.github/workflows/release.yml`) is
+configured to build once per target, verify OCI/provenance/SBOM binding, scan
+with Trivy v0.70.0 (`HIGH,CRITICAL` fail on fixable findings), and keyless-sign
+the exact OCI tar, raw SBOM, and raw provenance bytes using GitHub Actions OIDC
+and Cosign `v3.1.7`. No registry publication or GitHub Release is performed.
+The workflow has been statically validated locally and its Python
+signer/verifier tested with synthetic fixtures and a stub Cosign; **real
+GitHub-hosted OIDC signing has not been executed and no GitHub release tag
+exists yet**.
+
+For a downloaded `release-<target>-<version>` directory, verify before
+deploying:
+
+```bash
+python3 scripts/verify_signed_release.py \
+  --release-dir release-<target>-<version> \
+  --target <target> \
+  --version <version> \
+  --commit <full-40-hex-commit> \
+  --build-date <commit-date-RFC3339> \
+  --repository theakinwande/relay \
+  --tag v<version> \
+  --platform linux/amd64 \
+  --cosign /path/to/cosign-v3.1.7
+```
+
+The verifier fails closed unless checksums, exact file set, OCI/provenance/SBOM
+binding and source repository, expected certificate identity
+(`https://github.com/theakinwande/relay/.github/workflows/release.yml@refs/tags/v<version>`),
+OIDC issuer (`https://token.actions.githubusercontent.com`), pinned Cosign
+version, and all three Sigstore bundles verify. Production verification needs
+network access to Sigstore trust/transparency services unless a trusted root is
+provided/cached. Deploy only immutable image digests that match the verified
+release metadata and release notes; never deploy a floating tag.
 
 ### Configuration validation and troubleshooting startup
 
@@ -393,6 +435,16 @@ Implemented and tested in this repository:
     trusted-proxy client-IP parsing/tests, HTTP/metrics timeouts, graceful
     shutdown behavior, API liveness/readiness, multi-target non-root Docker
     images, hardened production Compose example, and deployment/backup docs.
+-   Non-publishing release workflow configuration (build/verify/Trivy
+    scan/keyless-sign stages), independent signed-release consumer verifier,
+    OCI/SBOM/provenance binding and negative tests (locally tested with
+    synthetic fixtures and stub Cosign; real GitHub-hosted OIDC signing and
+    registry publication pending approval/execution).
+-   Digest-pinned base images and pinned backup package closure with
+    `SOURCE_DATE_EPOCH`/`rewrite-timestamp=true` reproducibility controls;
+    locally measured two-build experiments show identical image manifests,
+    configs, layers, binaries, and SPDX SBOM statements, while BuildKit
+    provenance still contains non-deterministic invocation metadata.
 
 Operator responsibilities / not implemented inside Relay:
 

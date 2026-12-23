@@ -1,9 +1,10 @@
 name: Release verification
 
-# Builds and scans release images without publishing anything. Pushing to a
-# registry and creating GitHub Releases are intentionally NOT implemented;
-# they require a separate, reviewed, environment-protected workflow and
-# explicit authorization. See docs/RELEASE.md.
+# Builds, independently verifies, scans, and keyless-signs all four release
+# OCI artifacts using GitHub Actions OIDC. Publishing to a registry and
+# creating GitHub Releases are intentionally NOT implemented; they require a
+# separate, reviewed, environment-protected workflow and explicit
+# authorization. See docs/RELEASE.md.
 
 on:
   push:
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing verified release tag (for example v0.1.0-rc.1)'
+        description: 'Existing verified annotated release tag (dispatch from that tag ref)'
         required: true
         type: string
 
@@ -22,9 +23,6 @@ permissions:
 concurrency:
   group: release-verify-${{ github.ref }}
   cancel-in-progress: false
-
-env:
-  GO_VERSION: '1.26.x'
 
 jobs:
   preflight:
@@ -39,36 +37,83 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       sha: ${{ steps.meta.outputs.sha }}
       build_date: ${{ steps.meta.outputs.build_date }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
     steps:
-      - name: Check out the tagged commit
+      - name: Check out the dispatch/tag ref
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.ref }}
           fetch-depth: 0
 
-      - name: Validate SemVer tag and collect metadata
+      - name: Validate tag ref, annotated tag, ambiguity, and exact checkout
         id: meta
         env:
           TAG_INPUT: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          case "${GITHUB_EVENT_NAME}" in
+            push)
+              tag="${GITHUB_REF_NAME}"
+              ;;
+            workflow_dispatch)
+              tag="${TAG_INPUT:-}"
+              if [ -z "$tag" ]; then
+                echo "::error::workflow_dispatch requires the tag input"
+                exit 1
+              fi
+              if [ "${GITHUB_REF}" != "refs/tags/${tag}" ]; then
+                echo "::error::workflow_dispatch must run from refs/tags/${tag}; got ${GITHUB_REF}"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unsupported release event ${GITHUB_EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [ "${GITHUB_REF}" != "refs/tags/${tag}" ] || [ "${GITHUB_REF_NAME}" != "$tag" ]; then
+            echo "::error::release workflow must run from refs/tags/${tag}; got type=${GITHUB_REF_TYPE} ref=${GITHUB_REF} name=${GITHUB_REF_NAME}"
+            exit 1
+          fi
           semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
           if [[ ! "$tag" =~ $semver ]]; then
             echo "::error::tag '$tag' is not Semantic Versioning (expected vMAJOR.MINOR.PATCH[-pre])"
             exit 1
           fi
+          exact_tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+          if [ "$exact_tag" != "$tag" ]; then
+            echo "::error::checked-out commit is '$exact_tag', not the requested tag '$tag'"
+            exit 1
+          fi
+          mapfile -t tags_at_head < <(git tag --points-at HEAD)
+          if [ "${#tags_at_head[@]}" -ne 1 ] || [ "${tags_at_head[0]}" != "$tag" ]; then
+            echo "::error::release tag is ambiguous: HEAD has tags '${tags_at_head[*]:-none}', requested '$tag'"
+            exit 1
+          fi
+          ref_type="$(git cat-file -t "refs/tags/$tag")"
+          if [ "$ref_type" != "tag" ]; then
+            echo "::error::release policy requires an annotated tag; 'refs/tags/$tag' is a $ref_type"
+            exit 1
+          fi
+          tagged_commit="$(git rev-parse "refs/tags/$tag^{commit}")"
           sha="$(git rev-parse HEAD)"
+          if [ "$tagged_commit" != "$sha" ] || [ "${GITHUB_SHA}" != "$sha" ]; then
+            echo "::error::tag '$tag' resolves to $tagged_commit, HEAD is $sha, GITHUB_SHA is ${GITHUB_SHA}"
+            exit 1
+          fi
           build_date="$(git show -s --format=%cI HEAD)"
+          source_date_epoch="$(git show -s --format=%ct HEAD)"
           {
             echo "tag=$tag"
             echo "version=${tag#v}"
             echo "sha=$sha"
             echo "build_date=$build_date"
+            echo "source_date_epoch=$source_date_epoch"
           } >> "$GITHUB_OUTPUT"
-          printf 'tag=%s\nversion=%s\nsha=%s\nbuild_date=%s\n' "$tag" "${tag#v}" "$sha" "$build_date"
+          printf 'tag=%s\nversion=%s\nsha=%s\nbuild_date=%s\nsource_date_epoch=%s\n' \
+            "$tag" "${tag#v}" "$sha" "$build_date" "$source_date_epoch"
 
-      - name: Verify the tagged commit is reachable from main
+      - name: Verify the tagged commit is reachable from origin/main
         run: |
           set -euo pipefail
           git fetch --no-tags origin main
@@ -92,16 +137,34 @@ jobs:
           fi
           echo "successful CI runs for $SHA: $successes"
 
-      - name: Verify release metadata exists
+      - name: Verify changelog release section and notes template
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          grep -Fq "## [$VERSION]" CHANGELOG.md
+          python3 - "$VERSION" <<'PY'
+          import re
+          import sys
+
+          version = sys.argv[1]
+          with open("CHANGELOG.md", encoding="utf-8") as handle:
+              text = handle.read()
+          heading = re.search(r"^## \[" + re.escape(version) + r"\]\s*(.*)$", text, re.M)
+          if not heading:
+              sys.exit(f"CHANGELOG.md has no release section for {version}")
+          if "unreleased" in heading.group(1).lower():
+              sys.exit(f"CHANGELOG.md marks {version} as unreleased")
+          remainder = text[heading.end():]
+          next_section = re.search(r"^## \[", remainder, re.M)
+          body = remainder[: next_section.start()] if next_section else remainder
+          if not body.strip():
+              sys.exit(f"CHANGELOG.md section for {version} is empty")
+          print(f"CHANGELOG.md section for {version} is release-ready")
+          PY
           test -f docs/RELEASE_NOTES_TEMPLATE.md
 
   build:
-    name: Build and scan ${{ matrix.target }}
+    name: Build ${{ matrix.target }}
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -123,13 +186,116 @@ jobs:
       - name: Check out the tagged commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.sha }}
           fetch-depth: 1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
 
-      - name: Build image with SBOM and provenance (no publish)
+      # One authoritative build per target. The OCI artifact is the release
+      # candidate; later jobs verify and scan this exact artifact.
+      - name: Build release OCI artifact (SBOM + provenance)
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.sha }}
+          BUILD_DATE: ${{ needs.preflight.outputs.build_date }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/oci
+          docker buildx build \
+            --platform linux/amd64 \
+            --target "$TARGET" \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$COMMIT" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+            --provenance=mode=max \
+            --sbom=true \
+            --output "type=oci,dest=dist/${TARGET}.oci.tar,rewrite-timestamp=true" \
+            .
+          mkdir -p "dist/oci/${TARGET}"
+          tar -xf "dist/${TARGET}.oci.tar" -C "dist/oci/${TARGET}"
+
+      # BuildKit binds attestations with an annotation but emits empty in-toto
+      # subjects and an empty builder ID. This fills only those fields, keeps
+      # every build fact intact, and rewrites the OCI descriptors. The release
+      # tar is regenerated from the bound layout.
+      - name: Bind attestations to the image identity
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bind_oci_attestations.py \
+            --oci-dir "dist/oci/${TARGET}" \
+            --image-name "${IMAGE}:${VERSION}" \
+            --builder-id "https://github.com/moby/buildkit" \
+            --report-out "dist/${TARGET}.binding.json"
+          tar -C "dist/oci/${TARGET}" -cf "dist/${TARGET}.oci.tar" \
+            index.json oci-layout blobs
+
+      - name: Upload built OCI artifact and binding report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: |
+            dist/${{ matrix.target }}.oci.tar
+            dist/${{ matrix.target }}.binding.json
+          if-no-files-found: error
+          retention-days: 30
+
+  verify:
+    name: Verify ${{ matrix.target }}
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, worker, scheduler, backup]
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Download built OCI artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist
+
+      - name: Safely extract OCI tar for verification
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tarfile="dist/${TARGET}.oci.tar"
+          members="$(tar -tf "$tarfile")"
+          if printf '%s\n' "$members" | grep -Ev '^(index\.json|oci-layout|blobs/|blobs/sha256/|blobs/sha256/[0-9a-f]{64})$' >/dev/null; then
+            echo "::error::OCI tar contains unexpected members"
+            exit 1
+          fi
+          duplicates="$(printf '%s\n' "$members" | sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::OCI tar contains duplicate members"
+            exit 1
+          fi
+          if tar -tvf "$tarfile" | grep -Ev '^[d-]' >/dev/null; then
+            echo "::error::OCI tar contains symlinks or non-regular entries"
+            exit 1
+          fi
+          rm -rf "dist/oci/${TARGET}"
+          mkdir -p "dist/oci/${TARGET}"
+          tar -xf "$tarfile" -C "dist/oci/${TARGET}"
+
+      - name: Verify artifact identity, attestations, source, and embedded version
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -137,59 +303,220 @@ jobs:
           BUILD_DATE: ${{ needs.preflight.outputs.build_date }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          docker buildx build \
+          python3 scripts/verify_oci_release.py \
+            --oci-dir "dist/oci/${TARGET}" \
             --target "$TARGET" \
-            --build-arg VERSION="$VERSION" \
-            --build-arg COMMIT="$COMMIT" \
-            --build-arg BUILD_DATE="$BUILD_DATE" \
-            --provenance=mode=max \
-            --sbom=true \
-            --output "type=oci,dest=dist/${TARGET}.oci.tar" \
-            .
-          docker buildx build \
-            --target "$TARGET" \
-            --build-arg VERSION="$VERSION" \
-            --build-arg COMMIT="$COMMIT" \
-            --build-arg BUILD_DATE="$BUILD_DATE" \
-            --tag "${{ matrix.image }}:${VERSION}" \
-            --load \
-            .
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --build-date "$BUILD_DATE" \
+            --platform linux/amd64 \
+            --source-repository "https://github.com/${GITHUB_REPOSITORY}" \
+            --metadata-out "dist/${TARGET}.metadata.json" \
+            --sbom-out "dist/${TARGET}.sbom.spdx.json" \
+            --provenance-out "dist/${TARGET}.provenance.json"
 
-      - name: Scan image for HIGH and CRITICAL vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          # Policy: fail on HIGH/CRITICAL findings that have a fix. Unfixed
-          # findings are reported in the artifact but do not block; see
-          # docs/RELEASE.md for the review policy.
-          image-ref: ${{ matrix.image }}:${{ needs.preflight.outputs.version }}
-          format: table
-          exit-code: '1'
-          ignore-unfixed: true
-          severity: HIGH,CRITICAL
-          vuln-type: os,library
-          output: dist/trivy-${{ matrix.target }}.txt
-
-      - name: Record image identity and checksums
-        env:
-          TARGET: ${{ matrix.target }}
-          IMAGE: ${{ matrix.image }}
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          set -euo pipefail
-          docker image inspect "${IMAGE}:${VERSION}" --format '{{.Id}}' > "dist/${TARGET}.image-id.txt"
-          (cd dist && sha256sum ./*.oci.tar ./*.image-id.txt ./trivy-*.txt > checksums.txt)
-
-      - name: Upload SBOM/provenance and scan artifacts
+      - name: Upload verified release files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
-          path: dist/
+          name: verified-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: |
+            dist/${{ matrix.target }}.oci.tar
+            dist/${{ matrix.target }}.binding.json
+            dist/${{ matrix.target }}.metadata.json
+            dist/${{ matrix.target }}.sbom.spdx.json
+            dist/${{ matrix.target }}.provenance.json
           if-no-files-found: error
           retention-days: 30
 
-# Publishing is intentionally absent. A future publish job must:
-#   - run only from this verified tag, in a protected `release` environment;
-#   - request `packages: write` (and `contents: write` only for a GitHub Release);
-#   - push the exact tested image digests to GHCR, never rebuild silently;
-#   - attach SBOMs, checksums, and digests to the release.
+  scan:
+    name: Scan ${{ matrix.target }}
+    needs: [preflight, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, worker, scheduler, backup]
+    steps:
+      - name: Download verified release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist
+
+      - name: Safely extract verified OCI tar for scanning
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tarfile="dist/${TARGET}.oci.tar"
+          members="$(tar -tf "$tarfile")"
+          if printf '%s\n' "$members" | grep -Ev '^(index\.json|oci-layout|blobs/|blobs/sha256/|blobs/sha256/[0-9a-f]{64})$' >/dev/null; then
+            echo "::error::OCI tar contains unexpected members"
+            exit 1
+          fi
+          duplicates="$(printf '%s\n' "$members" | sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::OCI tar contains duplicate members"
+            exit 1
+          fi
+          if tar -tvf "$tarfile" | grep -Ev '^[d-]' >/dev/null; then
+            echo "::error::OCI tar contains symlinks or non-regular entries"
+            exit 1
+          fi
+          rm -rf "dist/oci/${TARGET}"
+          mkdir -p "dist/oci/${TARGET}"
+          tar -xf "$tarfile" -C "dist/oci/${TARGET}"
+
+      # Scans the exact verified OCI layout. Fixed HIGH/CRITICAL findings fail;
+      # unfixed findings are reported. The report is uploaded even on failure.
+      - name: Scan exact OCI release artifact
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: dist/oci/${{ matrix.target }}
+          version: v0.70.0
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          vuln-type: os,library
+          format: table
+          output: dist/trivy-${{ matrix.target }}.txt
+
+      - name: Upload Trivy report even when scan fails
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scan-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist/trivy-${{ matrix.target }}.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  sign:
+    name: Sign ${{ matrix.target }}
+    needs: [preflight, verify, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, worker, scheduler, backup]
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Download verified release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist
+
+      - name: Download Trivy scan report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scan-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: dist
+
+      - name: Safely extract verified OCI tar before signing
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          tarfile="dist/${TARGET}.oci.tar"
+          members="$(tar -tf "$tarfile")"
+          if printf '%s\n' "$members" | grep -Ev '^(index\.json|oci-layout|blobs/|blobs/sha256/|blobs/sha256/[0-9a-f]{64})$' >/dev/null; then
+            echo "::error::OCI tar contains unexpected members"
+            exit 1
+          fi
+          duplicates="$(printf '%s\n' "$members" | sort | uniq -d)"
+          if [ -n "$duplicates" ]; then
+            echo "::error::OCI tar contains duplicate members"
+            exit 1
+          fi
+          if tar -tvf "$tarfile" | grep -Ev '^[d-]' >/dev/null; then
+            echo "::error::OCI tar contains symlinks or non-regular entries"
+            exit 1
+          fi
+          rm -rf "dist/oci/${TARGET}"
+          mkdir -p "dist/oci/${TARGET}"
+          tar -xf "$tarfile" -C "dist/oci/${TARGET}"
+          test -f "dist/trivy-${TARGET}.txt"
+
+      - name: Sign verified OCI, SBOM, and provenance with keyless Cosign
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          COMMIT: ${{ needs.preflight.outputs.sha }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          BUILD_DATE: ${{ needs.preflight.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sign_release_artifacts.py \
+            --dist-dir dist \
+            --oci-dir "dist/oci/${TARGET}" \
+            --target "$TARGET" \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --tag "$TAG" \
+            --build-date "$BUILD_DATE" \
+            --platform linux/amd64 \
+            --repository "${GITHUB_REPOSITORY}" \
+            --workflow release.yml \
+            --cosign "$(command -v cosign)" \
+            --cosign-version v3.1.7
+
+      - name: Assemble final signed release artifact with checksums
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          out="release-${TARGET}"
+          rm -rf "$out"
+          mkdir -p "$out"
+          for name in \
+            "${TARGET}.oci.tar" \
+            "${TARGET}.oci.tar.sigstore.json" \
+            "${TARGET}.sbom.spdx.json" \
+            "${TARGET}.sbom.spdx.json.sigstore.json" \
+            "${TARGET}.provenance.json" \
+            "${TARGET}.provenance.json.sigstore.json" \
+            "${TARGET}.metadata.json" \
+            "${TARGET}.binding.json" \
+            "${TARGET}.signatures.json" \
+            "trivy-${TARGET}.txt"; do
+              cp "dist/${name}" "$out/${name}"
+          done
+          (
+            cd "$out"
+            mapfile -t files < <(find . -maxdepth 1 -type f ! -name checksums.txt -printf '%f\n' | sort)
+            sha256sum -- "${files[@]}" > checksums.txt
+            sha256sum -c checksums.txt
+          )
+
+      - name: Upload final signed release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}-${{ needs.preflight.outputs.version }}
+          path: release-${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 30
+
+# Publishing and registry signing are intentionally absent. A future publish
+# job must:
+#   - run only from this verified tag in a protected `release` environment;
+#   - request `packages: write` only for pushing the exact tested digests;
+#   - keep keyless signing restricted to the exact scanned artifact;
+#   - never rebuild or publish before independent consumer verification;
+#   - attach SBOMs, provenance, Cosign bundles, checksums, and digests.

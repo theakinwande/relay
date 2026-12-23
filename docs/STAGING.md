@@ -141,7 +141,13 @@ and restart, and migrations run explicitly before rollout.
 
 1.  **Validate artifact identity.** Confirm the four image digests against
     `docs/RELEASE.md`/release notes, `docker image inspect`, and that each
-    runtime binary reports the expected version with `--version`.
+    runtime binary reports the expected version with `--version`. For
+    downloaded release artifacts, first run the independent consumer verifier
+    (`scripts/verify_signed_release.py`) with the pinned Cosign `v3.1.7`
+    binary and exact workflow identity/issuer from `docs/RELEASE.md`; do not
+    deploy until checksums, OCI/SBOM/provenance binding, and all three Cosign
+    bundles verify. Real GitHub-hosted keyless signing and registry
+    publication are still pending owner approval and have not been executed.
 2.  **Verify configuration.** Render Compose (`docker compose config`), then
     start each process once; strict validation must pass. Do not print secret
     values.
@@ -218,7 +224,9 @@ PostgreSQL/Redis on the audit host, not staging infrastructure.
 | Backup | Restore into isolated empty database | PASS (local disposable) |
 | Backup | Post-restore processing | PASS (integration test) |
 | Deployment | Reverse proxy TLS, staging rollout | BLOCKED (no staging infrastructure) |
-| Release | Tag, registry publish, SBOM/signing | BLOCKED (approval and pipeline not implemented) |
+| Release | Release workflow build/verify/scan/keyless-sign configuration | PASS (locally tested with synthetic fixtures and stub Cosign; actionlint/shellcheck clean); GitHub-hosted execution pending |
+| Release | Independent signed-release consumer verifier and negative tests | PASS (local tests); real GitHub OIDC signature verification pending |
+| Release | Tag, registry publish, GitHub Release | BLOCKED (approval required; registry publishing workflow not implemented) |
 
 A staging release is accepted only when all staging rows are PASS and the
 results are recorded with image digests and timestamps.
@@ -307,10 +315,14 @@ Tested in this repository (see `docs/DEPLOYMENT.md` and
 `docs/BACKUP_RECOVERY.md`): strict configuration, TLS-mode validation, Redis
 TLS/ACL client support, trusted-proxy client IP handling, HTTP/metrics limits,
 graceful shutdown, non-root read-only containers, Compose hardening, backup/
-verify/restore, and post-restore processing.
+verify/restore, post-restore processing, and the non-publishing release
+build/verify/Trivy scan/keyless-signing configuration plus the independent
+signed-release consumer verifier (Python tests with synthetic OCI fixtures and
+a stub Cosign binary).
 
 Not implemented or not tested: actual staging infrastructure, reverse proxy
-configuration, registry publication, SBOM signing, image vulnerability
-scanning, automatic deployment/rollback, PITR/WAL archiving, encrypted
-off-site backups, and load/failure testing at staging scale. Do not treat this
-runbook as evidence that those exist.
+configuration, registry publication, GitHub-hosted release workflow execution
+including real GitHub OIDC/Fulcio/Rekor keyless signing, automatic deployment/
+rollback, PITR/WAL archiving, encrypted off-site backups, and load/failure
+testing at staging scale. Do not treat this runbook as evidence that those
+exist.

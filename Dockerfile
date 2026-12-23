@@ -1,12 +1,20 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
-# Base images are pinned by multi-architecture manifest digest. To update one:
-#   1. choose the intended tag (Go toolchain, Alpine runtime, PostgreSQL client)
-#   2. run: docker buildx imagetools inspect <image>:<tag>
+# Base images and the Dockerfile frontend are pinned by multi-architecture
+# manifest digest. To update one:
+#   1. choose the intended tag/version (Go toolchain, Alpine runtime,
+#      Dockerfile frontend, PostgreSQL client)
+#   2. run: docker buildx imagetools inspect <image>:<tag> (for syntax, use
+#      docker buildx imagetools inspect docker/dockerfile:1)
 #   3. verify the digest, architecture coverage, and (for backup) PostgreSQL
 #      client major version matches the supported server major version
-#   4. replace only the digest below and rebuild all targets
+#   4. replace only the digest above and rebuild all targets
+# Runtime images are reproducible: SOURCE_DATE_EPOCH and the exporter's
+# rewrite-timestamp=true option control image timestamps, and runtime packages
+# are either fixed by the Alpine base digest or pinned to exact versions.
 # Keep the backup image on PostgreSQL 16 client tools while servers run 16.
+# Alpine 3.22 is the nearest supported line with the fixed BusyBox package;
+# 3.21.10 is the latest 3.21 image but predates that security update.
 
 # --- Build stage -----------------------------------------------------------
 FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
@@ -37,13 +45,40 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="$ldflags" -o /out/relay-backup ./cmd/relay-backup
 
 # --- Shared minimal non-root runtime --------------------------------------
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab AS runtime-base
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime-base
 
-RUN addgroup -g 10001 -S relay && \
-    adduser -u 10001 -S -G relay -H -s /sbin/nologin relay
+# The pinned 3.22 base fixes the full runtime package set. Explicit pinned
+# security upgrades below avoid an implicit `apk upgrade` while removing
+# known fixable HIGH vulnerabilities; update both the base digest and these
+# pins together when Alpine publishes newer packages.
+RUN apk add --no-cache \
+      busybox=1.37.0-r24 \
+      busybox-binsh=1.37.0-r24 \
+      ssl_client=1.37.0-r24 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 && \
+    addgroup -g 10001 -S relay && \
+    adduser -u 10001 -S -G relay -H -s /sbin/nologin relay && \
+    sed -i -E 's/^(relay:[^:]*:)[0-9]+:/\10:/' /etc/shadow
+
+# Declared after the package layer so release metadata changes do not
+# invalidate it. These labels make the image's license and source explicit.
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.title="Relay" \
+      org.opencontainers.image.description="Distributed job processing platform" \
+      org.opencontainers.image.source="https://github.com/theakinwande/relay" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
 
 WORKDIR /app
 USER 10001:10001
+
+# Apache-2.0 requires the license and notice to accompany distributions.
+COPY LICENSE NOTICE /usr/share/licenses/relay/
 
 # --- Worker ----------------------------------------------------------------
 FROM runtime-base AS worker
@@ -56,13 +91,49 @@ COPY --from=builder --chown=10001:10001 /out/relay-scheduler /usr/local/bin/rela
 ENTRYPOINT ["/usr/local/bin/relay-scheduler"]
 
 # --- Backup/restore one-shot CLI ------------------------------------------
-# PostgreSQL 16 client tools must match the server major version.
-FROM postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 AS backup
-RUN addgroup -g 10001 -S relay && \
+# Client-only PostgreSQL 16 runtime: pg_dump/pg_restore without the server,
+# its entrypoint, or gosu. Keep the client major version aligned with the
+# supported server major version.
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS backup
+# Every installed package (the direct client plus its complete dependency
+# closure) is pinned to an exact version from the Alpine 3.22 repositories.
+# There is no implicit apk upgrade: if a pinned version is withdrawn, the
+# build fails instead of silently picking a different package set. Introduce
+# security updates by deliberately updating these pins (and the base digest
+# above) together, then rebuilding and scanning all targets.
+RUN apk add --no-cache \
+      postgresql16-client=16.16-r0 \
+      postgresql-common=1.2-r2 \
+      lz4-libs=1.10.0-r0 \
+      libpq=17.12-r0 \
+      ncurses-terminfo-base=6.5_p20250503-r0 \
+      libncursesw=6.5_p20250503-r0 \
+      readline=8.2.13-r1 \
+      zstd-libs=1.6.0-r1 \
+      busybox=1.37.0-r24 \
+      busybox-binsh=1.37.0-r24 \
+      ssl_client=1.37.0-r24 \
+      libcrypto3=3.5.10-r0 \
+      libssl3=3.5.10-r0 && \
+    addgroup -g 10001 -S relay && \
     adduser -u 10001 -S -G relay -H -s /sbin/nologin relay && \
+    sed -i -E 's/^(relay:[^:]*:)[0-9]+:/\10:/' /etc/shadow && \
     mkdir -p /backups && chown 10001:10001 /backups && chmod 0700 /backups
+
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.title="Relay backup" \
+      org.opencontainers.image.description="Relay PostgreSQL backup, verification, and restore tool" \
+      org.opencontainers.image.source="https://github.com/theakinwande/relay" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
 WORKDIR /app
 COPY --from=builder --chown=10001:10001 /out/relay-backup /usr/local/bin/relay-backup
+COPY LICENSE NOTICE /usr/share/licenses/relay/
 USER 10001:10001
 VOLUME ["/backups"]
 ENTRYPOINT ["/usr/local/bin/relay-backup"]

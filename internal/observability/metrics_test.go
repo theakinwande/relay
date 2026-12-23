@@ -287,7 +287,8 @@ func TestDBSourcesMetrics(t *testing.T) {
 	}
 }
 
-func TestStartMetricsServerLifecycle(t *testing.T) {
+func startMetricsServerForTest(t *testing.T, m *Metrics) (*http.Server, string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -296,38 +297,73 @@ func TestStartMetricsServerLifecycle(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatalf("close probe listener: %v", err)
 	}
-	m := New(Sources{})
-	m.IncJobSubmitted()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	srv, err := StartServer(addr, m, logger)
 	if err != nil {
-		t.Fatalf("StartServer: %v", err)
+		t.Fatalf("StartServer on %s: %v", addr, err)
 	}
-	t.Cleanup(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
-	})
+	return srv, addr
+}
 
-	client := &http.Client{Timeout: 200 * time.Millisecond}
-	deadline := time.Now().Add(2 * time.Second)
-	var resp *http.Response
-	for {
-		resp, err = client.Get("http://" + addr + "/metrics")
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("metrics server did not start: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+func shutdownMetricsServerForTest(t *testing.T, srv *http.Server) {
+	t.Helper()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		t.Errorf("shutdown metrics server: %v", err)
+	}
+}
+
+func fetchMetricsForTest(t *testing.T, addr string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/metrics", nil)
+	if err != nil {
+		t.Fatalf("build metrics request for %s: %v", addr, err)
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	defer client.CloseIdleConnections()
+	started := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("metrics request to %s failed after %s: %v", addr, time.Since(started), err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		t.Fatalf("read metrics: %v", err)
+		t.Fatalf("read metrics from %s after %s: %v", addr, time.Since(started), err)
 	}
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "relay_jobs_submitted_total 1") {
-		t.Fatalf("metrics response = %d %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("metrics response from %s = %d after %s: %s", addr, resp.StatusCode, time.Since(started), body)
+	}
+	return string(body)
+}
+
+func TestStartMetricsServerLifecycle(t *testing.T) {
+	m := New(Sources{})
+	m.IncJobSubmitted()
+	srv, addr := startMetricsServerForTest(t, m)
+	t.Cleanup(func() { shutdownMetricsServerForTest(t, srv) })
+
+	body := fetchMetricsForTest(t, addr)
+	if !strings.Contains(body, "relay_jobs_submitted_total 1") {
+		t.Fatalf("metrics body missing submitted count: %s", body)
+	}
+}
+
+func TestStartMetricsServerLifecycleStress(t *testing.T) {
+	const iterations = 50
+	for i := 0; i < iterations; i++ {
+		func() {
+			m := New(Sources{})
+			m.IncJobSubmitted()
+			srv, addr := startMetricsServerForTest(t, m)
+			defer shutdownMetricsServerForTest(t, srv)
+			body := fetchMetricsForTest(t, addr)
+			if !strings.Contains(body, "relay_jobs_submitted_total 1") {
+				t.Fatalf("iteration %d: metrics body missing submitted count: %s", i, body)
+			}
+		}()
 	}
 }
