@@ -134,7 +134,10 @@ jobs:
 
       # The backup/restore integration tests use standard PostgreSQL client
       # tools. Match the PostgreSQL 16 service container so a newer pg_dump
-      # does not emit settings unsupported by the restore server.
+      # does not emit settings unsupported by the restore server. Installing
+      # the versioned package does not control /usr/bin resolution on runners
+      # that already ship a newer default client, so select the package's
+      # versioned binary directory explicitly for all subsequent steps.
       - name: Install PostgreSQL 16 client tools
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -145,8 +148,34 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16
-          pg_dump --version
-          pg_restore --version
+          # Debian's versioned PostgreSQL packages place binaries in
+          # /usr/lib/postgresql/<major>/bin; prepend that directory to PATH for
+          # every later step instead of relying on pg_wrapper/default PATH.
+          pg_bin='/usr/lib/postgresql/16/bin'
+          test -x "${pg_bin}/pg_dump"
+          test -x "${pg_bin}/pg_restore"
+          echo "${pg_bin}" >> "$GITHUB_PATH"
+
+      - name: Verify PostgreSQL 16 client tools are selected
+        run: |
+          set -euo pipefail
+          for tool in pg_dump pg_restore; do
+            resolved="$(command -v "${tool}")"
+            printf '%s resolves to %s\n' "${tool}" "${resolved}"
+            case "${resolved}" in
+              /usr/lib/postgresql/16/bin/*) ;;
+              *)
+                echo "::error::${tool} resolved to ${resolved}, not the PostgreSQL 16 bin directory"
+                exit 1
+                ;;
+            esac
+            version="$("${tool}" --version)"
+            printf '%s\n' "${version}"
+            if ! grep -Eq '\(PostgreSQL\) 16\.' <<< "${version}"; then
+              echo "::error::${tool} did not report PostgreSQL 16"
+              exit 1
+            fi
+          done
 
       - name: Apply migrations
         run: goose -dir migrations postgres "$DATABASE_URL" up
@@ -232,7 +261,10 @@ jobs:
 
       # The backup/restore integration tests use standard PostgreSQL client
       # tools. Match the PostgreSQL 16 service container so a newer pg_dump
-      # does not emit settings unsupported by the restore server.
+      # does not emit settings unsupported by the restore server. Installing
+      # the versioned package does not control /usr/bin resolution on runners
+      # that already ship a newer default client, so select the package's
+      # versioned binary directory explicitly for all subsequent steps.
       - name: Install PostgreSQL 16 client tools
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -243,8 +275,34 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16
-          pg_dump --version
-          pg_restore --version
+          # Debian's versioned PostgreSQL packages place binaries in
+          # /usr/lib/postgresql/<major>/bin; prepend that directory to PATH for
+          # every later step instead of relying on pg_wrapper/default PATH.
+          pg_bin='/usr/lib/postgresql/16/bin'
+          test -x "${pg_bin}/pg_dump"
+          test -x "${pg_bin}/pg_restore"
+          echo "${pg_bin}" >> "$GITHUB_PATH"
+
+      - name: Verify PostgreSQL 16 client tools are selected
+        run: |
+          set -euo pipefail
+          for tool in pg_dump pg_restore; do
+            resolved="$(command -v "${tool}")"
+            printf '%s resolves to %s\n' "${tool}" "${resolved}"
+            case "${resolved}" in
+              /usr/lib/postgresql/16/bin/*) ;;
+              *)
+                echo "::error::${tool} resolved to ${resolved}, not the PostgreSQL 16 bin directory"
+                exit 1
+                ;;
+            esac
+            version="$("${tool}" --version)"
+            printf '%s\n' "${version}"
+            if ! grep -Eq '\(PostgreSQL\) 16\.' <<< "${version}"; then
+              echo "::error::${tool} did not report PostgreSQL 16"
+              exit 1
+            fi
+          done
 
       - name: Apply migrations
         run: goose -dir migrations postgres "$DATABASE_URL" up

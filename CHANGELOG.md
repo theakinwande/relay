@@ -10,6 +10,30 @@ not been tagged or published.
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-23
+
+Second release candidate. `v0.1.0-rc.1` remains an immutable tag on commit
+`9080ca82995de4c15158d957ee319ca726c2aee1`, but its exact-commit CI failed and
+it is not release-ready; this candidate supersedes it. It has not been
+published to a registry or deployed.
+
+### Fixed
+
+-   CI now selects PostgreSQL 16 client binaries from
+    `/usr/lib/postgresql/16/bin` ahead of runner defaults and asserts that
+    both `pg_dump` and `pg_restore` resolve there and report major version 16.
+    This prevents a preinstalled PostgreSQL 18 client from emitting
+    `transaction_timeout` against the PostgreSQL 16 service in the backup and
+    restore integration tests.
+-   Redis Stream retention now converts minimum age to an exclusive boundary
+    at `(cutoff_ms + 1)-0`, so entries created in the cutoff millisecond are
+    handled correctly. This fixes the same-millisecond false "no eligible
+    entries" result for `MinAge=0` while preserving minimum-age semantics,
+    consumer-group safety, bounded batches, atomicity, and cross-replica
+    locking. Deterministic Redis Stream ID tests cover same-millisecond
+    entries, exact minimum-age cutoffs, and cutoffs older than the stream
+    clock.
+
 ### Added
 
 -   Supply-chain release completion (release stage E): non-publishing release
@@ -48,7 +72,7 @@ not been tagged or published.
     publication or `contents: write`/`packages: write`.
 -   `docs/RELEASE.md`, `docs/STAGING.md`, `docs/DEPLOYMENT.md`, `README.md`, and
     the release-notes template updated for signing verification, consumer
-    commands, reproducibility evidence, and pending GitHub-hosted execution.
+    commands, reproducibility evidence, and release-candidate status.
 -   CI shell scripts cleaned up for `shellcheck`; workflows lint clean with
     `actionlint`.
 -   Release-tooling Python tests close all file handles and treat
@@ -67,11 +91,10 @@ not been tagged or published.
 
 ### Known limitations
 
--   GitHub-hosted execution of the release workflow, real GitHub OIDC/Fulcio/
-    Rekor keyless signing, tagging, registry publication, and GitHub Release
-    creation have **not** been executed; they require owner approval. Local
-    tests use synthetic fixtures and stub signatures, not real keyless
-    signatures.
+-   Real GitHub-hosted workflow execution and keyless signing evidence must be
+    obtained from the GitHub Actions run for the exact immutable tag and
+    independently verified; local tests use synthetic fixtures and stub
+    signatures, not real keyless signatures.
 -   BuildKit provenance/OCI archive bytes are not fully reproducible because
     BuildKit embeds invocation timestamps/IDs and LLB step digests; image
     content and SPDX SBOM statements are stable in measured two-build runs.
@@ -80,8 +103,10 @@ not been tagged or published.
 
 ## [0.1.0-rc.1] - 2026-12-22
 
-First controlled release candidate. It has not been tagged, published, or
-deployed to staging.
+First controlled release candidate. Tagged as `v0.1.0-rc.1` on commit
+`9080ca82995de4c15158d957ee319ca726c2aee1`; its exact-commit CI and release
+workflow preflight failed, so it was never published or deployed and is
+superseded by `0.1.0-rc.2`.
 
 ### Added
 
@@ -172,5 +197,6 @@ deployed to staging.
 -   No dashboard yet.
 -   No staging environment has been provisioned or accepted.
 
-[Unreleased]: https://github.com/theakinwande/relay/compare/v0.1.0-rc.1...HEAD
+[Unreleased]: https://github.com/theakinwande/relay/compare/v0.1.0-rc.2...HEAD
+[0.1.0-rc.2]: https://github.com/theakinwande/relay/releases/tag/v0.1.0-rc.2
 [0.1.0-rc.1]: https://github.com/theakinwande/relay/releases/tag/v0.1.0-rc.1

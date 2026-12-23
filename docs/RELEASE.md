@@ -1,15 +1,19 @@
 # Release Engineering
 
-> **Status: implemented and locally verified; GitHub-hosted execution
-> pending.** Implemented in this repository and verified locally: embedded
-> version metadata with `--version`, digest- and package-pinned runtime images
-> with reproducibility controls, independent OCI/attestation verification, a
-> keyless Cosign signing workflow configuration, an independent signed-release
-> consumer verifier, tests including negative cases, and release
-> documentation. **Not yet executed or authorized:** the GitHub-hosted release
-> workflow (no tag exists, and real GitHub OIDC keyless signing has not been
-> run), registry publication, a publishing workflow, staging deployment, or a
-> GitHub Release. Nothing has been pushed, tagged, published, or deployed.
+> **Status: release candidate `0.1.0-rc.2`.** Implemented in this repository
+> and verified locally: embedded version metadata with `--version`, digest-
+> and package-pinned runtime images with reproducibility controls, independent
+> OCI/attestation verification, a keyless Cosign signing workflow
+> configuration, an independent signed-release consumer verifier, tests
+> including negative cases, and release documentation. The previous candidate
+> tag `v0.1.0-rc.1` remains immutable but was **not** release-ready: its
+> exact-commit CI failed on PostgreSQL 18 client resolution and a
+> same-millisecond Redis Stream retention cutoff defect, and its release
+> workflow run failed preflight without generating signed artifacts.
+> `v0.1.0-rc.2` contains both fixes and deterministic regression coverage.
+> Real GitHub OIDC keyless signing evidence comes only from a GitHub Actions
+> workflow run for an exact immutable tag and independent verification of its
+> uploaded artifacts; no published registry image or GitHub Release exists.
 
 Relay releases are traceable to an exact Git commit and immutable container
 digests. A release is never identified only by a moving tag such as `latest`
@@ -21,13 +25,15 @@ Relay uses [Semantic Versioning](https://semver.org/) `MAJOR.MINOR.PATCH`.
 While the API is pre-1.0, minor versions may include incompatible changes;
 the API documentation records them.
 
--   **First controlled staging release: `0.1.0-rc.1`.** The final `0.1.0`
-    tag is created only after staging acceptance.
+-   **Current release candidate: `0.1.0-rc.2`.** The earlier `v0.1.0-rc.1`
+    tag remains immutable and is superseded because its exact-commit CI
+    failed; it is not release-ready. The final `0.1.0` tag is created only
+    after staging acceptance.
 -   Git tags are annotated, signed where a signing key is available, and named
-    `v<version>` (for example `v0.1.0-rc.1`). Tags are created only on commits
+    `v<version>` (for example `v0.1.0-rc.2`). Tags are created only on commits
     already pushed to `main` and covered by a successful CI run.
 -   Tags are never moved or recreated. A released version is immutable.
--   Container image tags mirror the version without the `v` (`0.1.0-rc.1`)
+-   Container image tags mirror the version without the `v` (`0.1.0-rc.2`)
     and also include `sha-<12-character commit>`. Deployments reference image
     **digests**, never floating tags.
 -   A moving `staging` tag may exist for convenience but must never be used in
@@ -44,9 +50,9 @@ Each release records:
 | Worker image | `ghcr.io/theakinwande/relay-worker@sha256:...` (same) |
 | Scheduler image | `ghcr.io/theakinwande/relay-scheduler@sha256:...` (same) |
 | Backup image | `ghcr.io/theakinwande/relay-backup@sha256:...` (same) |
-| OCI artifact | `<target>.oci.tar` containing the image plus attestation manifests; Cosign-signed by `release.yml` (pending GitHub-hosted run) |
-| SBOM | Raw SPDX JSON attestation statement (`<target>.sbom.spdx.json`); Cosign-signed by `release.yml` (pending GitHub-hosted run) |
-| Provenance | Raw SLSA v1 provenance statement (`<target>.provenance.json`), post-processed to bind the image subject and BuildKit builder ID; Cosign-signed by `release.yml` (pending GitHub-hosted run) |
+| OCI artifact | `<target>.oci.tar` containing the image plus attestation manifests; Cosign-signed by `release.yml` when run for an immutable tag |
+| SBOM | Raw SPDX JSON attestation statement (`<target>.sbom.spdx.json`); Cosign-signed by `release.yml` when run for an immutable tag |
+| Provenance | Raw SLSA v1 provenance statement (`<target>.provenance.json`), post-processed to bind the image subject and BuildKit builder ID; Cosign-signed by `release.yml` when run for an immutable tag |
 | Binding report | `<target>.binding.json` recording the post-processing (old/new statement digests and builder identity) |
 | Signatures | `<target>.oci.tar.sigstore.json`, `<target>.sbom.spdx.json.sigstore.json`, `<target>.provenance.json.sigstore.json` and `<target>.signatures.json` |
 | Checksums | `checksums.txt` with SHA-256 sums of the OCI tar, SBOM, provenance, binding, metadata, signing report, signature bundles, and scan report |
@@ -67,8 +73,8 @@ contain the commit SHA and all four image digests.
 ## 3. Changelog and release notes
 
 `CHANGELOG.md` uses the [Keep a Changelog](https://keepachangelog.com/) format
-and currently contains a `0.1.0-rc.1` entry. Entries marked `unreleased` have
-not been tagged or published.
+and currently contains entries through `0.1.0-rc.2`. Entries marked
+`unreleased` have not been tagged or published.
 
 Every release note follows `docs/RELEASE_NOTES_TEMPLATE.md` and includes:
 
@@ -104,11 +110,11 @@ var (
     and injects them with `-ldflags -X`. Example:
     ``` bash
     docker build --target api \
-      --build-arg VERSION=0.1.0-rc.1 \
+      --build-arg VERSION=0.1.0-rc.2 \
       --build-arg COMMIT="$(git rev-parse HEAD)" \
       --build-arg BUILD_DATE="$(git show -s --format=%cI HEAD)" \
       --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" \
-      -t relay-api:0.1.0-rc.1 .
+      -t relay-api:0.1.0-rc.2 .
     ```
 -   No public HTTP version endpoint exists; the API contract is unchanged.
 
@@ -233,10 +239,19 @@ Security updates are introduced deliberately, never via an implicit
 `.github/workflows/release.yml` is implemented as a **non-publishing**
 workflow: it builds, verifies, scans, and keyless-signs all four targets and
 uploads a final signed artifact directory. It has no registry login, push, tag
-creation, GitHub Release, `packages: write`, or `contents: write` step. **It
-has not been executed on GitHub** in this environment; its syntax and shell
-scripts were validated locally, and the Python signer/verifier were tested
-locally with a stub Cosign executable.
+creation, GitHub Release, `packages: write`, or `contents: write` step.
+
+The workflow ran for `v0.1.0-rc.1` (run `51420669000`) and failed preflight
+because exact-commit CI (run `51420631590`) failed for the PostgreSQL 18
+client resolution and same-millisecond Redis Stream retention cutoff defects;
+the build, verify, scan, and sign jobs were skipped and no signed artifacts
+were generated. `v0.1.0-rc.2` fixes both defects (CI explicitly selects and
+asserts `/usr/lib/postgresql/16/bin` clients, and retention uses the corrected
+millisecond cutoff boundary with deterministic tests). Its workflow syntax
+and shell scripts are validated locally with `actionlint`/`shellcheck`, and
+the Python signer/verifier are tested locally with a stub Cosign executable;
+real GitHub OIDC keyless signing evidence exists only after the workflow runs
+for the immutable tag and its artifacts are independently verified.
 
 ### Workflow stages
 
@@ -453,13 +468,13 @@ root is supplied):
 
 ``` bash
 python3 scripts/verify_signed_release.py \
-  --release-dir release-api-0.1.0-rc.1 \
+  --release-dir release-api-0.1.0-rc.2 \
   --target api \
-  --version 0.1.0-rc.1 \
+  --version 0.1.0-rc.2 \
   --commit <full-40-hex-commit> \
   --build-date <commit-date-RFC3339> \
   --repository theakinwande/relay \
-  --tag v0.1.0-rc.1 \
+  --tag v0.1.0-rc.2 \
   --platform linux/amd64 \
   --cosign /path/to/cosign-v3.1.7
 ```
@@ -470,7 +485,7 @@ identity/issuer:
 ``` bash
 cosign verify-blob \
   --bundle api.oci.tar.sigstore.json \
-  --certificate-identity "https://github.com/theakinwande/relay/.github/workflows/release.yml@refs/tags/v0.1.0-rc.1" \
+  --certificate-identity "https://github.com/theakinwande/relay/.github/workflows/release.yml@refs/tags/v0.1.0-rc.2" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
   api.oci.tar
 ```
@@ -479,6 +494,14 @@ cosign verify-blob \
 
 Locally verified in this change:
 
+-   CI installs `postgresql-client-16`, prepends
+    `/usr/lib/postgresql/16/bin` via `GITHUB_PATH`, and asserts that `pg_dump`
+    and `pg_restore` resolve there and report PostgreSQL major version 16 in
+    both integration and race jobs.
+-   Retention converts `MinAge` to the exclusive endpoint
+    `(cutoff_ms + 1)-0`; deterministic Redis tests cover same-millisecond
+    entries with `MinAge=0`, exact minimum-age cutoff preservation, and a
+    cutoff older than the stream clock.
 -   Python unit/integration-style tests for the OCI verifier, binder, signer,
     and signed-release consumer verifier (run with
     `PYTHONDONTWRITEBYTECODE=1 python3 -W error::ResourceWarning -m unittest discover -s scripts -p 'test_*.py'`).
@@ -490,19 +513,19 @@ Locally verified in this change:
     `shellcheck v0.12.0` (no findings).
 -   Two-build reproducibility experiment on all four targets (Section 5).
 
-Not yet verified / pending owner approval:
+Not yet verified / pending approval for `v0.1.0-rc.2`:
 
--   Actual execution of `.github/workflows/release.yml` on GitHub Actions,
-    including annotated tag creation, CI-run lookup, OIDC token exchange,
-    Fulcio certificate issuance, Rekor transparency-log inclusion, and real
-    keyless signature verification.
--   A real GitHub-hosted signed release artifact and network verification with
-    Cosign against the public Sigstore trust root.
+-   Actual execution of `.github/workflows/release.yml` for the `v0.1.0-rc.2`
+    annotated tag on GitHub Actions, including exact-commit CI success,
+    OIDC token exchange, Fulcio certificate issuance, Rekor transparency-log
+    inclusion, and independent verification of the uploaded signed artifacts.
+-   A real GitHub-hosted signed release artifact for `v0.1.0-rc.2` verified
+    with Cosign against the public Sigstore trust root.
 -   Registry publication and GitHub Release creation (intentionally absent).
 
-These pending items must not be represented as already executed. Synthetic
-test fixtures and stub signatures are not evidence of a real keyless signing
-run.
+The failed `v0.1.0-rc.1` workflow run produced no artifacts and is not release
+evidence. Synthetic test fixtures and stub signatures are not evidence of a
+real keyless signing run.
 
 ### Final artifact layout
 
@@ -637,10 +660,12 @@ Before a staging release:
     implemented locally (real GitHub OIDC verification pending).
 -   [x] Apache License 2.0 selected by the owner and added with the copyright
     notice in `NOTICE` (third-party dependencies retain their own licenses).
--   [ ] Push the local commits on `main` (approval required).
--   [ ] Create and push annotated tag `v0.1.0-rc.1` (approval required).
+-   [ ] Push the local commits on `main` after owner approval.
+-   [ ] Create and push annotated tag `v0.1.0-rc.2` (approval required; the
+    immutable `v0.1.0-rc.1` tag is superseded and must not be moved).
 -   [ ] Execute `.github/workflows/release.yml` on GitHub for the annotated
-    tag and verify real keyless signatures.
+    tag and independently verify the real keyless signatures and uploaded
+    artifacts.
 -   [ ] Approve and configure GHCR packages and authentication.
 -   [ ] Implement/approve the publishing workflow.
 -   [ ] Appoint the staging host/domain and secret delivery mechanism.

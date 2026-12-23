@@ -260,7 +260,8 @@ images) and CA files readable by UID `10001`.
     `scripts/verify_signed_release.py` and the pinned Cosign `v3.1.7` binary
     as described under "Release artifact and signature verification" below.
     Registry publishing and GitHub-hosted signing are not yet approved or
-    executed; only locally validated workflow/verifier artifacts exist today.
+    executed for `v0.1.0-rc.2`; the superseded `v0.1.0-rc.1` workflow run
+    failed preflight without producing signed artifacts.
 4.  Configure `TRUSTED_PROXIES` to the exact reverse-proxy IP/CIDR. Terminate
     client TLS at the reverse proxy and forward only to the API port with
     `X-Forwarded-For` overwritten/sanitized for external clients.
@@ -297,9 +298,11 @@ with Trivy v0.70.0 (`HIGH,CRITICAL` fail on fixable findings), and keyless-sign
 the exact OCI tar, raw SBOM, and raw provenance bytes using GitHub Actions OIDC
 and Cosign `v3.1.7`. No registry publication or GitHub Release is performed.
 The workflow has been statically validated locally and its Python
-signer/verifier tested with synthetic fixtures and a stub Cosign; **real
-GitHub-hosted OIDC signing has not been executed and no GitHub release tag
-exists yet**.
+signer/verifier tested with synthetic fixtures and a stub Cosign. The
+`v0.1.0-rc.1` workflow run failed preflight because exact-commit CI failed
+and produced no signed artifacts; `v0.1.0-rc.2` supersedes it with the fixes
+and must be independently verified after its workflow run. No registry
+publication or GitHub Release is performed.
 
 For a downloaded `release-<target>-<version>` directory, verify before
 deploying:

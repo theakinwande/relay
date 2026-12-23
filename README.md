@@ -388,7 +388,7 @@ make tidy           # Tidy Go dependencies
 -   [x] Configurable HTTP timeouts, header/body limits, and graceful shutdown audit
 -   [x] Multi-target non-root container images and hardened production Compose example
 -   [x] Deployment and security runbook ([docs/DEPLOYMENT.md](docs/DEPLOYMENT.md))
--   [x] Supply-chain release engineering ([docs/RELEASE.md](docs/RELEASE.md)): digest-pinned reproducible images, non-publishing build/verify/Trivy scan/keyless-signing workflow configuration, independent signed-release consumer verifier, and negative tests (locally verified; GitHub-hosted OIDC signing, registry publish, and tagging pending)
+-   [x] Supply-chain release engineering ([docs/RELEASE.md](docs/RELEASE.md)): digest-pinned reproducible images, non-publishing build/verify/Trivy scan/keyless-signing workflow configuration, independent signed-release consumer verifier, and negative tests (locally verified; superseded `v0.1.0-rc.1` failed preflight; `v0.1.0-rc.2` hosted signing and registry publish pending)
 -   [ ] Dashboard (Phase 6)
 
 ## Development notes

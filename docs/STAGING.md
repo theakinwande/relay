@@ -146,8 +146,10 @@ and restart, and migrations run explicitly before rollout.
     (`scripts/verify_signed_release.py`) with the pinned Cosign `v3.1.7`
     binary and exact workflow identity/issuer from `docs/RELEASE.md`; do not
     deploy until checksums, OCI/SBOM/provenance binding, and all three Cosign
-    bundles verify. Real GitHub-hosted keyless signing and registry
-    publication are still pending owner approval and have not been executed.
+    bundles verify. Real GitHub-hosted keyless signing has no verified
+    artifacts for the superseded `v0.1.0-rc.1` candidate; `v0.1.0-rc.2`
+    signing evidence and registry publication are still pending and must be
+    independently verified before deployment.
 2.  **Verify configuration.** Render Compose (`docker compose config`), then
     start each process once; strict validation must pass. Do not print secret
     values.
@@ -224,9 +226,9 @@ PostgreSQL/Redis on the audit host, not staging infrastructure.
 | Backup | Restore into isolated empty database | PASS (local disposable) |
 | Backup | Post-restore processing | PASS (integration test) |
 | Deployment | Reverse proxy TLS, staging rollout | BLOCKED (no staging infrastructure) |
-| Release | Release workflow build/verify/scan/keyless-sign configuration | PASS (locally tested with synthetic fixtures and stub Cosign; actionlint/shellcheck clean); GitHub-hosted execution pending |
-| Release | Independent signed-release consumer verifier and negative tests | PASS (local tests); real GitHub OIDC signature verification pending |
-| Release | Tag, registry publish, GitHub Release | BLOCKED (approval required; registry publishing workflow not implemented) |
+| Release | Release workflow build/verify/scan/keyless-sign configuration | PASS (locally tested with synthetic fixtures and stub Cosign; actionlint/shellcheck clean); `v0.1.0-rc.1` failed preflight; `v0.1.0-rc.2` hosted execution pending |
+| Release | Independent signed-release consumer verifier and negative tests | PASS (local tests); real GitHub OIDC signature verification of `v0.1.0-rc.2` artifacts pending |
+| Release | Tag, registry publish, GitHub Release | `v0.1.0-rc.1` immutable/superseded; `v0.1.0-rc.2` candidate; registry publish/GitHub Release BLOCKED (approval required; publishing workflow not implemented) |
 
 A staging release is accepted only when all staging rows are PASS and the
 results are recorded with image digests and timestamps.
@@ -321,8 +323,8 @@ signed-release consumer verifier (Python tests with synthetic OCI fixtures and
 a stub Cosign binary).
 
 Not implemented or not tested: actual staging infrastructure, reverse proxy
-configuration, registry publication, GitHub-hosted release workflow execution
-including real GitHub OIDC/Fulcio/Rekor keyless signing, automatic deployment/
-rollback, PITR/WAL archiving, encrypted off-site backups, and load/failure
-testing at staging scale. Do not treat this runbook as evidence that those
-exist.
+configuration, registry publication, verified GitHub-hosted release artifact
+signing for `v0.1.0-rc.2` (the superseded `v0.1.0-rc.1` run failed preflight
+without artifacts), automatic deployment/rollback, PITR/WAL archiving,
+encrypted off-site backups, and load/failure testing at staging scale. Do not
+treat this runbook as evidence that those exist.

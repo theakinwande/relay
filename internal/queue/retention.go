@@ -123,6 +123,16 @@ func parseRetentionResult(raw any) (StreamRetentionResult, error) {
 // deletes at most ARGV[3] entries below it. XTRIM MINID is not used because an
 // exact trim is unbounded and the LIMIT form is only valid for approximate
 // trimming; XRANGE + XDEL is exact and bounded while still atomic.
+//
+// The boundary is exclusive. A group boundary (last-delivered-id or oldest
+// pending ID) is kept because XRANGE ends at `(< boundary)`. MinAge is also
+// converted to an exclusive boundary: IDs are millisecond-precision, so every
+// entry through cutoff_ms (including every sequence at that millisecond) has
+// age >= MinAge. Using cutoff_ms."-0" would wrongly exclude entries from that
+// millisecond, including all entries when MinAge is zero and now is still in
+// the same millisecond as publication. Instead use (cutoff_ms + 1)."-0",
+// which is strictly greater than all eligible IDs at cutoff_ms and no
+// greater than the first ID of the next millisecond.
 var retentionScript = redis.NewScript(`
 local key = KEYS[1]
 local now_ms = tonumber(ARGV[1])
@@ -198,8 +208,11 @@ if boundary == nil then
   return {'skipped', 'no boundary', '0-0', 0, redis.call('XLEN', key)}
 end
 local cutoff_ms = now_ms - min_age_ms
-if cutoff_ms < 0 then cutoff_ms = 0 end
-local cutoff = tostring(cutoff_ms) .. '-0'
+if cutoff_ms < 0 then
+  return {'skipped', 'no eligible entries', '0-0', 0, redis.call('XLEN', key)}
+end
+-- Exclusive endpoint for IDs whose millisecond is <= cutoff_ms.
+local cutoff = string.format('%.0f', cutoff_ms + 1) .. '-0'
 if id_less(cutoff, boundary) then boundary = cutoff end
 if boundary == '0-0' then
   return {'skipped', 'no eligible entries', boundary, 0, redis.call('XLEN', key)}

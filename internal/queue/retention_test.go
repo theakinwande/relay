@@ -254,6 +254,116 @@ func TestStreamRetentionConsumerGroupSafety(t *testing.T) {
 	}
 }
 
+func TestStreamRetentionMillisecondBoundary(t *testing.T) {
+	ctx, rdb := retentionTestRedis(t)
+
+	addEntries := func(t *testing.T, stream string, ids []string) {
+		t.Helper()
+		for _, id := range ids {
+			if err := rdb.XAdd(ctx, &redis.XAddArgs{
+				Stream: stream,
+				ID:     id,
+				Values: map[string]any{"job_id": "job-" + id},
+			}).Err(); err != nil {
+				t.Fatalf("XAdd %s: %v", id, err)
+			}
+		}
+	}
+	runScript := func(t *testing.T, client *Client, nowMs, minAgeMs, limit int64) StreamRetentionResult {
+		t.Helper()
+		raw, err := retentionScript.Run(ctx, rdb, []string{client.stream}, nowMs, minAgeMs, limit, client.group).Result()
+		if err != nil {
+			t.Fatalf("retention script: %v", err)
+		}
+		result, err := parseRetentionResult(raw)
+		if err != nil {
+			t.Fatalf("parse retention result: %v", err)
+		}
+		return result
+	}
+	readAndAck := func(t *testing.T, client *Client, count int) {
+		t.Helper()
+		for _, msg := range readTestMessages(t, ctx, client, count) {
+			if err := client.Ack(ctx, msg.ID); err != nil {
+				t.Fatalf("Ack %s: %v", msg.ID, err)
+			}
+		}
+	}
+
+	t.Run("zero min age includes entries in the current millisecond", func(t *testing.T) {
+		stream, group := retentionTestStream(t, rdb)
+		client := newClient(rdb, stream, group)
+		if err := client.EnsureGroup(ctx); err != nil {
+			t.Fatalf("EnsureGroup: %v", err)
+		}
+		const nowMs int64 = 1798054720257
+		ids := []string{
+			fmt.Sprintf("%d-0", nowMs),
+			fmt.Sprintf("%d-1", nowMs),
+			fmt.Sprintf("%d-2", nowMs),
+		}
+		addEntries(t, stream, ids)
+		readAndAck(t, client, len(ids))
+
+		result := runScript(t, client, nowMs, 0, 100)
+		if result.Skipped || result.Removed != 2 || result.Length != 1 {
+			t.Fatalf("retention result = %+v, want 2 removed and length 1", result)
+		}
+		if got := streamIDs(t, ctx, rdb, stream); !slices.Equal(got, []string{ids[2]}) {
+			t.Fatalf("stream IDs = %v, want last-delivered entry %s preserved", got, ids[2])
+		}
+	})
+
+	t.Run("min age boundary includes exact cutoff and preserves newer entries", func(t *testing.T) {
+		stream, group := retentionTestStream(t, rdb)
+		client := newClient(rdb, stream, group)
+		if err := client.EnsureGroup(ctx); err != nil {
+			t.Fatalf("EnsureGroup: %v", err)
+		}
+		const nowMs int64 = 1798054721257
+		ids := []string{
+			fmt.Sprintf("%d-0", nowMs-1001),
+			fmt.Sprintf("%d-1", nowMs-1000),
+			fmt.Sprintf("%d-2", nowMs-999),
+			fmt.Sprintf("%d-0", nowMs),
+		}
+		addEntries(t, stream, ids)
+		readAndAck(t, client, len(ids))
+
+		result := runScript(t, client, nowMs, 1000, 100)
+		if result.Skipped || result.Removed != 2 || result.Length != 2 {
+			t.Fatalf("retention result = %+v, want cutoff entries removed and newer entries retained", result)
+		}
+		if got := streamIDs(t, ctx, rdb, stream); !slices.Equal(got, ids[2:]) {
+			t.Fatalf("stream IDs = %v, want %v", got, ids[2:])
+		}
+	})
+
+	t.Run("min age older than stream clock has no eligible entries", func(t *testing.T) {
+		stream, group := retentionTestStream(t, rdb)
+		client := newClient(rdb, stream, group)
+		if err := client.EnsureGroup(ctx); err != nil {
+			t.Fatalf("EnsureGroup: %v", err)
+		}
+		const nowMs int64 = 1000
+		ids := []string{
+			fmt.Sprintf("%d-0", nowMs-2),
+			fmt.Sprintf("%d-1", nowMs-1),
+		}
+		addEntries(t, stream, ids)
+		readAndAck(t, client, len(ids))
+		before := streamIDs(t, ctx, rdb, stream)
+
+		result := runScript(t, client, nowMs, nowMs+1, 100)
+		if !result.Skipped || result.Reason != "no eligible entries" || result.Removed != 0 {
+			t.Fatalf("retention result = %+v, want skipped with no eligible entries", result)
+		}
+		if after := streamIDs(t, ctx, rdb, stream); !slices.Equal(after, before) {
+			t.Fatalf("stream changed despite min age cutoff in the past: %v -> %v", before, after)
+		}
+	})
+}
+
 func TestStreamRetentionMinAge(t *testing.T) {
 	ctx, rdb := retentionTestRedis(t)
 	stream, group := retentionTestStream(t, rdb)

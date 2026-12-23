@@ -368,7 +368,10 @@ The workflow has six jobs:
   Redis environment variables, so integration tests self-skip.
 -   **Integration tests** — starts isolated `postgres:16-alpine` and
   `redis:7-alpine` service containers with health checks, installs goose
-  and PostgreSQL 16 client tools, applies all migrations, and runs
+  and `postgresql-client-16`, prepends the package's
+  `/usr/lib/postgresql/16/bin` directory to `GITHUB_PATH`, and asserts that
+  `pg_dump` and `pg_restore` resolve there and report PostgreSQL major version
+  16 before applying all migrations and running
   `go test -count=1 -v ./...` with `RELAY_TEST_DATABASE_URL` and
   `RELAY_TEST_REDIS_ADDR`. It inspects the verbose log and fails if any
   test reported `--- SKIP` or if required PostgreSQL, Redis, backup/restore,
